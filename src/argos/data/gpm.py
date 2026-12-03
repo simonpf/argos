@@ -15,9 +15,8 @@ import pansat
 from pansat.time import TimeRange
 from pansat.utils import get_resample_info, resample_data
 from pansat.products.satellite.gpm import (
-    l1c_r_xcal2016c_gpm_gmi_v07a,
-    l1c_r_xcal2016c_gpm_gmi_v07b,
-    l1c_xcal2016v_gcomw1_amsr2_v07a,
+    l1c_r_xcal2016c_gpm_gmi_v08a,
+    l1c_xcal2016v_gcomw1_amsr2_v08a,
     l1c_xcal2019v_noaa20_atms_v07a,
     l1c_xcal2019v_npp_atms_v07a,
     l1c_xcal2016v_noaa18_mhs_v07a,
@@ -35,8 +34,8 @@ from pansat.products.satellite.gpm import (
     l1c_xcal2025n_tropics03_tms_parv804,
     l1c_xcal2025n_tropics05_tms_parv804,
     l1c_xcal2025n_tropics06_tms_parv804,
-    l2a_gprof_gpm_gmi_v08a,
-    l2a_gprof_gcomw1_amsr2_v08a
+    l2a_clim_gprof_gpm_gmi_v08a,
+    l2a_clim_gprof_gcomw1_amsr2_v08a
 )
 import xarray as xr
 import zarr
@@ -366,7 +365,7 @@ class GPMObs:
 # GPM sensor instances
 gpm_gmi_obs = GPMObs(
     name="gpm_gmi",
-    products=[l1c_r_xcal2016c_gpm_gmi_v07a, l1c_r_xcal2016c_gpm_gmi_v07b],
+    products=[l1c_r_xcal2016c_gpm_gmi_v08a],
     radius_of_influence=15e3,
     channel_properties={
         (1, 0): MWChannelProperties(10.65, 96.5, 0.0, "V"),
@@ -382,6 +381,24 @@ gpm_gmi_obs = GPMObs(
         (2, 1): MWChannelProperties(166.00, 3893.0, 0.0, "H"),
         (2, 2): MWChannelProperties(183.31, 1358.0, 3.0, "V"),
         (2, 3): MWChannelProperties(183.31, 1874.0, 7.0, "V"),
+    }
+)
+
+gcomw1_amsr2_obs = GPMObs(
+    name="gcomw1_amsr2",
+    products=[l1c_xcal2016v_gcomw1_amsr2_v08a],
+    radius_of_influence=15e3,
+    channel_properties={
+        (1, 0): MWChannelProperties(10.65, 96.5, 0.0, "V"),
+        (1, 1): MWChannelProperties(10.65, 94.7, 0.0, "H"),
+        (1, 2): MWChannelProperties(18.70, 193.0, 0.0, "V"),
+        (1, 3): MWChannelProperties(18.70, 194.0, 0.0, "H"),
+        (1, 4): MWChannelProperties(23.80, 367.0, 0.0, "V"),
+        (1, 4): MWChannelProperties(23.80, 367.0, 0.0, "H"),
+        (1, 5): MWChannelProperties(36.64, 697.0, 0.0, "V"),
+        (1, 6): MWChannelProperties(36.64, 707.0, 0.0, "H"),
+        (1, 7): MWChannelProperties(89.00, 5865.0, 0.0, "V"),
+        (1, 8): MWChannelProperties(89.00, 5918.0, 0.0, "H"),
     }
 )
 
@@ -482,7 +499,7 @@ _AMSR2_CHANNEL_PROPERTIES = {
 
 gcomw1_amsr2_obs = GPMObs(
     name="gcomw1_amsr2",
-    products=[l1c_xcal2016v_gcomw1_amsr2_v07a],
+    products=[l1c_xcal2016v_gcomw1_amsr2_v08a],
     radius_of_influence=15e3,
     channel_properties=_AMSR2_CHANNEL_PROPERTIES,
 )
@@ -616,7 +633,6 @@ class GPMRefData:
         start_time = datetime(year, month, day)
         end_time = start_time + timedelta(days=1)
         time_range = TimeRange(start_time, end_time)
-
         for product in self.products:
             recs = product.get(TimeRange(start_time, end_time))
             for rec in recs:
@@ -762,12 +778,12 @@ class GPMRefData:
 # GPM sensor instances
 gpm_gmi_ref = GPMRefData(
     name="gprof_gmi",
-    products=[l2a_gprof_gpm_gmi_v08a],
+    products=[l2a_clim_gprof_gpm_gmi_v08a],
     radius_of_influence=15e3,
 )
 
 gpm_amsr2_ref = GPMRefData(
     name="gprof_amsr2",
-    products=[l2a_gprof_gcomw1_amsr2_v08a],
+    products=[l2a_clim_gprof_gcomw1_amsr2_v08a],
     radius_of_influence=15e3,
 )
