@@ -2,33 +2,22 @@
 argos.data.dataset
 ==================
 
-An interface to extract training data for the Argos multi-satellite precipitation retrieval
-system. The interface combines preprocessed observations from geostationary and polar-orbiting
-satellites and combines them with reference precipitation estimates from GPROF V08.
+This module provides functionality to create Argos training data files as well
+as the dataset class for loading training samples from the extracted training
+data files.
 
+The data extraction uses a super-grid with a grid-cell size of 200 km. The super cells
+correspond to 80 x 80 tiles of geostationary observations and 40 x 40 cells of microwave
+and reference precipitation data.
 
-Each input (geostationary) store holds an ``obs`` array of shape
-``(channel, 7200, 14400)`` on a global 0.025-degree grid, while the reference
-(``gprof_gmi``) store holds a ``surface_precip`` array of shape ``(3600, 7200)``
-on a global 0.05-degree grid -- i.e. the geostationary observations have twice
-the resolution of the reference data.
+The ArgosData class is used to extract co-located observations and reference precipitation
+estimates from the raw Argos observations.
 
-Both kinds of store additionally contain:
-
-* an ``availability`` field of shape ``(90, 180)`` -- the data coverage on a
-  grid coarsened by a factor of 80 (relative to the 0.025-degree grid), so each
-  cell spans 2 degrees and the cells of the input and reference grids are
-  spatially aligned.
-* a ``time`` field: a scalar acquisition time for the (instantaneous)
-  geostationary observations and a ``(90, 180)`` field of per-cell scan times
-  for the GPM swath reference data.
-
-The availability and time fields of every file are read up front so that
-suitable, temporally-matched samples can be enumerated without touching the
-(large) observation arrays.
+The ArgosDataset class provides a PyTorch interface to load the data for training the Argos
+retrievals.
 """
 from concurrent.futures import ProcessPoolExecutor
-from functools import cached_property
+from functools import cache, cached_property
 import hashlib
 import html
 import logging
@@ -48,92 +37,51 @@ from tqdm import tqdm
 import xarray as xr
 import zarr
 
+from argos.grids import get_default_grid
+from argos.data.satellite import (
+    N_GEO_SLOTS,
+    N_MW_SLOTS,
+    get_satellite,
+    Satellite
+)
+
+
+zarr.config.set({
+    "threading.max_workers": 1,
+    "codec_pipeline": {
+        "path": "zarrs.ZarrsCodecPipeline",
+        "direct_io": True,
+        "chunk_concurrent_minimum": 1,
+        "chunk_concurrent_maximum": 1,
+        "batch_size": 1
+    },
+})
+
 
 LOGGER = logging.getLogger(__name__)
 
 
 # Geometry of the global grids. The availability/time fields are stored on a
 # grid coarsened by ``COARSENING`` relative to the 0.025-degree input grid, so
-# each availability cell covers ``OBS_CELL`` input pixels and ``REF_CELL``
+# each availability cell covers ``GEO_CELL`` input pixels and ``REF_CELL``
 # reference pixels.
 N_CELLS_LAT = 90
 N_CELLS_LON = 180
-OBS_CELL = 80  # Input (0.025-degree) pixels per availability cell.
+GEO_CELL = 80  # Input (0.025-degree) pixels per availability cell.
 REF_CELL = 40  # Reference (0.05-degree) pixels per availability cell.
-RESOLUTION_RATIO = OBS_CELL // REF_CELL  # Input pixels per reference pixel.
+MW_CELL = 40
+RESOLUTION_RATIO = GEO_CELL // REF_CELL  # Input pixels per reference pixel.
 
 DEFAULT_INPUT_SATELLITES = ("goes16", "goes18", "goes19", "seviri", "seviri_io")
 DEFAULT_MICROWAVE_SATELLITES = (
-    "noaa20_atms", "npp_atms",
+    "gpm_gmi", "gcomw1_amsr2", "noaa20_atms", "npp_atms",
     "f16_ssmis", "f17_ssmis", "f18_ssmis", "f19_ssmis",
     "noaa18_mhs", "noaa19_mhs", "metopa_mhs", "metopb_mhs", "metopc_mhs",
     "tropics03_tms", "tropics05_tms", "tropics06_tms",
 )
 DEFAULT_REFERENCE = "gprof_gmi"
 
-from argos.data.satellite import (  # noqa: E402
-    N_SLOTS, N_MW_SLOTS, EXTRA_SLOT,
-    SLOT_WAVELENGTHS, SLOT_NAMES, MW_SLOTS, MW_SLOT_NAMES,
-    get_satellite,
-)
 
-
-def _match_cell(
-    dataset: "TrainingDataset",
-    cell_scan_time: Tuple[Tuple[int, int], "np.datetime64"],
-    cell_rng: "np.random.Generator",
-    ref_times: "np.ndarray",
-    ref_filenames: "np.ndarray",
-    n_steps: int,
-    frames: int,
-    step: "np.timedelta64",
-    scene_size: int,
-    require_microwave: bool,
-) -> List[Tuple]:
-    (row, col), scan_time = cell_scan_time
-    matches = np.where(
-        ref_times[:, row, col] == np.datetime64(scan_time, "ns")
-    )[0]
-    if matches.size == 0:
-        return []
-    ref_path = dataset._store_path(
-        dataset.reference_name, str(ref_filenames[matches[0]])
-    )
-
-    slot_obs = [
-        dataset.find_slot_observations(
-            (row, col), scan_time,
-            slot=n_steps - s, step=step, super_cell=scene_size,
-        )
-        for s in range(frames)
-    ]
-
-    mw_files: List[Optional[Path]] = [
-        obs["mw"][int(cell_rng.integers(len(obs["mw"])))] if obs["mw"] else None
-        for obs in slot_obs
-    ]
-    if require_microwave and all(f is None for f in mw_files):
-        return []
-
-    seen_geo: set = set()
-    geo_sat_names: List[str] = []
-    for obs in slot_obs:
-        for p in obs["geo"]:
-            n = p.parent.name
-            if n not in seen_geo:
-                seen_geo.add(n)
-                geo_sat_names.append(n)
-
-    result = []
-    for geo_sat in geo_sat_names:
-        geo_files: List[Optional[Path]] = [
-            next((p for p in obs["geo"] if p.parent.name == geo_sat), None)
-            for obs in slot_obs
-        ]
-        result.append(
-            ((row, col), scan_time, ref_path, geo_sat, geo_files, mw_files)
-        )
-    return result
 
 
 def slot_observations(
@@ -201,122 +149,18 @@ def worker_init_fn(worker_id: int) -> None:
     np.random.seed(torch.initial_seed() % (2**32))
 
 
-class _SampleIndex:
-    """
-    Compact, fork-safe table of training samples.
-
-    Each sample is one reduced-resolution reference cell with at least one valid
-    input. The data is held in a few contiguous numpy arrays rather than a list
-    of dicts, so forked ``DataLoader`` workers share it via copy-on-write without
-    the memory blow-up (and refcount churn) of a large Python object graph. It is
-    also small enough to cache to disk and reload directly, avoiding a re-read of
-    the large per-sensor metadata indices in every worker.
-
-    Arrays (``n`` samples, ``S`` input sensors, ``R`` reference files):
-
-    * ``coords`` ``(n, 2)`` int32 -- full-resolution ``(row, column)`` cell center
-    * ``ref_file`` ``(n,)`` int32 -- index into ``ref_filenames``
-    * ``ref_time`` ``(n,)`` datetime64 -- the reference cell's scan time (from the
-      per-cell time field, *not* the granule filename, which can be ~90 min off)
-    * ``sensor_file`` ``(n, S)`` int32 -- per-sensor file index, ``-1`` if the
-      sensor has no matching data at the sample
-    * ``sensors`` ``(S,)`` / ``groups`` ``(S,)`` -- column sensor names and their
-      ``"geo"``/``"mw"`` group
-    * ``filenames`` -- sensor name -> its ``str`` filename array
-    * ``ref_filenames`` ``(R,)`` -- reference filenames
-    * ``norm_stats`` -- per-sensor normalization statistics
-    """
-
-    def __init__(
-        self,
-        coords: np.ndarray,
-        ref_file: np.ndarray,
-        ref_time: np.ndarray,
-        sensor_file: np.ndarray,
-        sensors: np.ndarray,
-        groups: np.ndarray,
-        filenames: Dict[str, np.ndarray],
-        ref_filenames: np.ndarray,
-        norm_stats: Dict[str, Dict[str, np.ndarray]],
-    ):
-        self.coords = coords
-        self.ref_file = ref_file
-        self.ref_time = ref_time
-        self.sensor_file = sensor_file
-        self.sensors = sensors
-        self.groups = groups
-        self.filenames = filenames
-        self.ref_filenames = ref_filenames
-        self.norm_stats = norm_stats
-        self.geo_cols = np.where(groups == "geo")[0]
-        self.mw_cols = np.where(groups == "mw")[0]
-
-    def __len__(self) -> int:
-        return self.coords.shape[0]
-
-    def save(self, path: Path) -> None:
-        arrays = {
-            "coords": self.coords,
-            "ref_file": self.ref_file,
-            "ref_time": self.ref_time,
-            "sensor_file": self.sensor_file,
-            "sensors": self.sensors,
-            "groups": self.groups,
-            "ref_filenames": self.ref_filenames,
-        }
-        for sensor in self.sensors.tolist():
-            arrays[f"fn__{sensor}"] = self.filenames[sensor]
-        if self.norm_stats:
-            arrays["norm_stat_types"] = np.array(sorted(self.norm_stats.keys()))
-            for stype, stats in self.norm_stats.items():
-                arrays[f"nmin__{stype}"] = stats["min"]
-                arrays[f"nmax__{stype}"] = stats["max"]
-        np.savez_compressed(str(path), **arrays)
-
-    @classmethod
-    def load(cls, path: Path) -> "_SampleIndex":
-        with np.load(str(path), allow_pickle=False) as cache:
-            sensors = cache["sensors"]
-            filenames, norm_stats = {}, {}
-            for sensor in sensors.tolist():
-                filenames[sensor] = cache[f"fn__{sensor}"]
-            if "norm_stat_types" in cache:
-                for stype in cache["norm_stat_types"].tolist():
-                    norm_stats[stype] = {
-                        "min": cache[f"nmin__{stype}"],
-                        "max": cache[f"nmax__{stype}"],
-                    }
-            return cls(
-                coords=cache["coords"],
-                ref_file=cache["ref_file"],
-                ref_time=cache["ref_time"],
-                sensor_file=cache["sensor_file"],
-                sensors=sensors,
-                groups=cache["groups"],
-                filenames=filenames,
-                ref_filenames=cache["ref_filenames"],
-                norm_stats=norm_stats,
-            )
-
 
 class ArgosData(Dataset):
     """
-    Dataset pairing geostationary observations with GPM surface precipitation.
-
-    Each sample is a spatially- and temporally-matched tile consisting of a
-    geostationary observation patch (the input) and the co-located
-    ``surface_precip`` patch from the GPM reference data (the target). Tiles are
-    aligned to the 2-degree availability grid and the input patch is
-    ``RESOLUTION_RATIO`` times larger (in pixels) than the reference patch.
+    The ArgosData class provides an interface to prepare training data in .zarr format for
+    the Argos retrieval.
     """
-
     def __init__(
         self,
         path: Union[str, Path],
         input_satellites: Sequence[str] = DEFAULT_INPUT_SATELLITES,
         microwave_satellites: Sequence[str] = DEFAULT_MICROWAVE_SATELLITES,
         reference_name: str = DEFAULT_REFERENCE,
-        tile_size: int = 128,
         time_window: np.timedelta64 = np.timedelta64(10, "m"),
         position_jitter: int = REF_CELL,
         slot_channels: bool = True,
@@ -333,9 +177,6 @@ class ArgosData(Dataset):
                 input. These are on the lower (reference) resolution grid and,
                 like the reference, have a per-cell scan time.
             reference_name: Name of the reference sub-directory.
-            tile_size: Side length of the (square) reference tile in reference
-                pixels. The input tile has side length
-                ``tile_size * RESOLUTION_RATIO``.
             time_window: Maximum allowed difference between an input
                 acquisition time and a reference cell's scan time.
             position_jitter: Maximum random shift of the tile center applied
@@ -360,19 +201,14 @@ class ArgosData(Dataset):
         super().__init__()
         self.path = Path(path)
         self.input_satellites = tuple(input_satellites)
+
+        get_priority = lambda name: get_satellite(name).priority
+        microwave_satellites = sorted(microwave_satellites, key=get_priority)
+
         self.microwave_satellites = tuple(microwave_satellites)
         self.reference_name = reference_name
-        self.tile_size = int(tile_size)
         self.time_window = np.timedelta64(time_window, "ns")
         self.position_jitter = int(position_jitter)
-        self.slot_channels = bool(slot_channels)
-        self.normalize = bool(normalize)
-        self.require_both_inputs = bool(require_both_inputs)
-
-        if self.tile_size > REF_CELL * min(N_CELLS_LAT, N_CELLS_LON):
-            raise ValueError(
-                f"A tile_size of {self.tile_size} exceeds the global grid."
-            )
 
         # Map each satellite name to its type ("geo" or "mw") from the registry.
         self._satellite_group = {
@@ -380,12 +216,8 @@ class ArgosData(Dataset):
             **{sat: "mw" for sat in self.microwave_satellites},
         }
 
-    # ``DataLoader(worker_init_fn=...)`` helper to seed NumPy per worker.
     worker_init_fn = staticmethod(worker_init_fn)
 
-    # ------------------------------------------------------------------
-    # File discovery
-    # ------------------------------------------------------------------
     @cached_property
     def geo_files(self) -> Dict[str, List[Path]]:
         """Mapping of each input satellite name to its sorted list of '.zarr' stores."""
@@ -406,11 +238,6 @@ class ArgosData(Dataset):
     def reference_files(self) -> Dict[str, List[Path]]:
         """Mapping of the reference name to its sorted list of '.zarr' stores."""
         files = sorted((self.path / self.reference_name).glob("*.zarr"))
-        if len(files) == 0:
-            raise FileNotFoundError(
-                f"No reference '.zarr' stores found in "
-                f"'{self.path / self.reference_name}'."
-            )
         return {self.reference_name: files}
 
     def load_target_precip(
@@ -419,7 +246,21 @@ class ArgosData(Dataset):
             cell_ind_row: int,
             cell_ind_col: int,
             size: int
-    ):
+    ) -> np.ndarray:
+        """
+        Load and decode reference precipitation.
+
+        Args:
+            sample_ind: The sample index identifying the reference data file.
+            cell_ind_row: The reference cell row index.
+            cell_ind_col: The reference cell column index.
+            size: The numbers of cells to load.
+
+        Return:
+            The reference precipitation with scaling factors and missing values
+            applied.
+
+        """
         meta = self.reference_meta
         filename = meta.filename.data[sample_ind]
         lat_slc = slice(
@@ -447,24 +288,71 @@ class ArgosData(Dataset):
             cell_ind_col: int,
             size: int
     ):
+        """
+        Load slice of geo observations centered on a super-grid cell.
+
+        Args:
+            path: A path object pointing to the file from which to read the observations.
+            cell_ind_row: The row index of the cell for which to load the observations.
+            cell_ind_col: The column index of the cell for which to load the observations.
+
+        Return:
+            The observations with scaling factors applied and missing values replaced.
+
+        """
         lat_slc = slice(
-            OBS_CELL * (cell_ind_row - size // 2),
-            OBS_CELL * (cell_ind_row + size // 2)
+            GEO_CELL * (cell_ind_row - size // 2),
+            GEO_CELL * (cell_ind_row + size // 2)
         )
         lon_slc = slice(
-            OBS_CELL * (cell_ind_col - size // 2),
-            OBS_CELL * (cell_ind_col + size // 2)
+            GEO_CELL * (cell_ind_col - size // 2),
+            GEO_CELL * (cell_ind_col + size // 2)
 
         )
+        return self.load_geo_obs_slc(path, lat_slc, lon_slc)
+
+
+    def load_geo_obs_slc(
+            self,
+            path: Path,
+            lat_slc: slice,
+            lon_slc: slice
+    ):
+        """
+        Load slice of geo observations from .zarr file.
+
+        Args:
+            path: A path object pointing to the file from which to read the observations.
+            lat_slc: A slice object defining the latitudinal extent to read.
+            lon_slc: A slice object defining the longitudinal extent to read.
+
+        Return:
+            The observations with scaling factors applied and missing values replaced.
+
+        """
         store =  zarr.open(path)
         obs = np.array(store["obs"][:, lat_slc, lon_slc])
 
         fval = store.attrs["fill_value"]
-        offsets = store.attrs["offsets"]
         mask = obs == fval
         obs = obs.astype(np.float32)
         obs[mask] = np.nan
-        return np.array(offsets)[:, None, None] + obs
+
+        if "scale_factor" in store.attrs:
+            sfac = store.attrs["scale_factor"]
+            obs = sfac * obs
+
+        if "offsets" in store.attrs:
+            offsets = store.attrs["offsets"]
+        else:
+            offsets = np.zeros(obs.shape[0], dtype=obs.dtype)
+
+        obs = np.array(offsets)[:, None, None] + obs
+
+        if path.name.startswith("goes"):
+            obs[:6] *= 100.0
+
+        return obs
 
 
     def load_mw_obs(
@@ -474,15 +362,48 @@ class ArgosData(Dataset):
             cell_ind_col: int,
             size: int
     ):
+        """
+        Load slice of microwave observations centered on a super-grid cell.
+
+        Args:
+            path: A path object pointing to the file from which to read the observations.
+            cell_ind_row: The row index of the cell for which to load the observations.
+            cell_ind_col: The column index of the cell for which to load the observations.
+
+        Return:
+            The observations with scaling factors applied and missing values replaced.
+
+        """
         lat_slc = slice(
-            REF_CELL * (cell_ind_row - size // 2),
-            REF_CELL * (cell_ind_row + size // 2)
+            MW_CELL * (cell_ind_row - size // 2),
+            MW_CELL * (cell_ind_row + size // 2)
         )
         lon_slc = slice(
-            REF_CELL * (cell_ind_col - size // 2),
-            REF_CELL * (cell_ind_col + size // 2)
+            MW_CELL * (cell_ind_col - size // 2),
+            MW_CELL * (cell_ind_col + size // 2)
 
         )
+        return self.load_mw_obs_slc(path, lat_slc, lon_slc)
+
+
+    def load_mw_obs_slc(
+            self,
+            path: Path,
+            lat_slc: slice,
+            lon_slc: slice,
+    ):
+        """
+        Load slice of MW observations from .zarr file.
+
+        Args:
+            path: A path object pointing to the file from which to read the observations.
+            lat_slc: A slice object defining the latitudinal extent to read.
+            lon_slc: A slice object defining the longitudinal extent to read.
+
+        Return:
+            The observations with scaling factors applied and missing values replaced.
+
+        """
         store =  zarr.open(path)
         obs = np.array(store["obs"][:, lat_slc, lon_slc])
 
@@ -490,6 +411,10 @@ class ArgosData(Dataset):
         mask = obs == fval
         obs = obs.astype(np.float32)
         obs[mask] = np.nan
+
+        sfac = store.attrs["scale_factor"]
+        obs = sfac * obs
+
 
         return obs
 
@@ -499,8 +424,13 @@ class ArgosData(Dataset):
             ref_ind: int,
             subsample: int = 10,
             n_steps: int = 8,
+            tile_size: int = 4 ,
     ) -> xr.Dataset:
+        """
+        Extract matched observations and reference precipitation including both
+        Geo and MW.
 
+        """
         ref_data = self.reference_meta[{"samples": ref_ind}]
         ref_time = ref_data.time.data
         ref_time = ref_time[np.isfinite(ref_time)]
@@ -517,7 +447,6 @@ class ArgosData(Dataset):
             data = data[{"samples": inds}]
             mw_meta[sat] = data
 
-
         for geo_sat in self.input_satellites:
 
             geo_data = self.geo_meta[geo_sat]
@@ -532,7 +461,7 @@ class ArgosData(Dataset):
             valid_geo = np.stack([data.availability.data.any(0) for data in mw_meta.values()]).sum(0)
             valid = valid * valid_geo
             cells = list(zip(*np.where(valid)))
-            sze = 4
+            sze = tile_size
             cells = [
                 cell for cell in cells
                 if sze // 2 <= cell[1] and cell[1] <= N_CELLS_LAT - sze // 2
@@ -540,7 +469,11 @@ class ArgosData(Dataset):
                 and 15 < cell[1] and cell[1] < 75
             ]
 
-            cell_inds = np.random.choice(np.arange(len(cells)), len(cells) // subsample, replace=False)
+            cell_inds = np.random.choice(
+                np.arange(len(cells)),
+                len(cells) // subsample,
+                replace=False
+            )
             cells = [cells[ind] for ind in cell_inds]
 
 
@@ -555,6 +488,8 @@ class ArgosData(Dataset):
 
                 obs_geo = []
                 obs_mw = []
+                mw_sensor = []
+
                 time_geo = []
                 time_mw = []
 
@@ -569,7 +504,10 @@ class ArgosData(Dataset):
                     if d_t[geo_ind] < self.time_window:
                         geo_file = geo_data.filename.data[geo_ind]
                         geo_time = geo_data.time.data[geo_ind]
-                        obs = self.load_geo_obs(self.path / geo_sat / geo_file, *cell[1:], 4)
+                        obs = self.load_geo_obs(
+                            self.path / geo_sat / geo_file,
+                            *cell[1:], tile_size
+                        )
                         obs = slot_observations(obs, geo_sat)
                     else:
                         obs = np.nan * np.zeros_like(obs_geo[-1])
@@ -578,10 +516,12 @@ class ArgosData(Dataset):
                     time_geo.append(geo_time)
 
                     M, N = obs.shape[1:]
-                    obs_mw_s = np.nan * np.zeros((15, M // 2, N // 2))
+                    obs_mw_s = np.nan * np.zeros((N_MW_SLOTS, M // 2, N // 2))
+                    mw_sensor_s = -1.0 * np.ones_like(obs_mw_s[0])
                     mw_time = np.datetime64("NAT", "ns")
 
-                    for mw_sat, data in mw_meta_c.items():
+
+                    for sat_ind, (mw_sat, data) in enumerate(mw_meta_c.items()):
 
                         d_t = np.abs(slot_time - data.time.data)
                         mw_inds = np.where(d_t < self.time_window)[0]
@@ -592,26 +532,36 @@ class ArgosData(Dataset):
                         slot_times = slot_data.time.data
                         mw_time = slot_times[np.isfinite(slot_times)][0]
                         obs_s = slot_observations(
-                            self.load_mw_obs(self.path / mw_sat / mw_file, *cell[1:], 4),
+                            self.load_mw_obs(
+                                self.path / mw_sat / mw_file,
+                                *cell[1:], tile_size
+                            ),
                             mw_sat
                         )
                         new = np.isnan(obs_mw_s) * np.isfinite(obs_s)
                         obs_mw_s[new] = obs_s[new]
+                        mw_sensor_s[new.any(0)] = sat_ind
 
                     time_mw.append(mw_time)
                     obs_mw.append(obs_mw_s)
+                    mw_sensor.append(mw_sensor_s)
 
 
                 obs_geo = np.stack(obs_geo, axis=1)
                 obs_mw = np.stack(obs_mw, axis=1)
-                targ = self.load_target_precip(ref_ind, cell[1], cell[2], 4)
+                mw_sensor = np.stack(mw_sensor, axis=0)
+                targ = self.load_target_precip(ref_ind, cell[1], cell[2], tile_size)
                 sample = xr.Dataset({
                     "obs_geo": (("channels_geo", "time", "y_geo", "x_geo"), obs_geo),
                     "obs_mw": (("channels_mw", "time", "y", "x"), obs_mw),
+                    "mw_sensor": (("time", "y", "x"), mw_sensor.astype(np.int8)),
                     "time_mw": (("time"), np.array(time_mw).astype("datetime64[s]")),
                     "time_geo": (("time"), np.array(time_geo).astype("datetime64[s]")),
                     "surface_precip": (("y", "x"), targ),
                 })
+                sat_names = list(mw_meta)
+                sample.attrs["microwave_satellites"] = sat_names
+
                 samples.append(sample)
 
         if len(samples) == 0:
@@ -669,6 +619,7 @@ class ArgosData(Dataset):
 
         return xr.concat(samples, dim="samples")
 
+
     def extract_training_data_geo(
             self,
             output_path: Path,
@@ -676,28 +627,44 @@ class ArgosData(Dataset):
             end_time: np.datetime64,
             include_mw: bool = False,
             subsample: int = 10,
-    ):
+    ) -> None:
+        """
+        Extract training data from matched reference and geostationary observations.
+
+        Args:
+            output_path: The file path for the output file.
+            start_time: The start time a which to start data extraction.
+            end_time: The end time at which to end data extraction.
+            include_mw: Whether to include observations from microwave sensors.
+            subsample: Subsampling applied to thin the matched reference cells.
+        """
         from numcodecs.zarr3 import Blosc
         output_path = Path(output_path)
 
         compressor = Blosc(cname="zstd", clevel=4)
         encoding = {
             "obs_geo": {
-                "chunks": (1, 16, 320, 320),
-                "dtype": "float32",
-                "compressor": compressor
+                "chunks": (1, N_GEO_SLOTS, 320, 320),
+                "compressors": compressor,
+                "dtype": "int16",
+                "scale_factor": 1.0,
+                "_FillValue": np.int16(-32768),
             },
             "surface_precip":  {
                 "chunks": (1, 160, 160),
-                "dtype": "float32",
-                "compressor": compressor
+                "compressors": compressor,
+                "dtype": "uint16",
+                "scale_factor": 0.01,
+                "_FillValue": np.uint16(2 ** 16 - 1),
             },
         }
         if include_mw:
             encoding["obs_mw"] = {
-                "chunks": (1, 17, 160, 160),
-                "dtype": "float32",
-                "compressor": compressor
+                "chunks": (1, N_MW_SLOTS, 160, 160),
+                "compressors": compressor,
+                "dtype": "int16",
+                "scale_factor": 1.0,
+                "_FillValue": np.int16(-32768),
             }
             encoding["time_geo"] = {
                 "dtype": "float32"
@@ -712,7 +679,11 @@ class ArgosData(Dataset):
 
         for ref_ind in tqdm(ref_inds, "Extracting Training Samples"):
             if include_mw:
-                samples = self.extract_matches_geo_mw(ref_ind, subsample=subsample)
+                samples = self.extract_matches_geo_mw(
+                    ref_ind,
+                    subsample=subsample,
+                    n_steps=12
+                )
                 if samples is not None:
                     has_mw = np.isfinite(samples.obs_mw).any(("channels_mw", "time", "y", "x"))
                     samples = samples[{"samples": has_mw}]
@@ -734,7 +705,12 @@ class ArgosData(Dataset):
                     )
 
 
-    def extract_matches_mw(self, ref_ind: int, subsample: int = 10) -> xr.Dataset:
+    def extract_matches_mw(
+            self,
+            ref_ind: int,
+            subsample: int = 10,
+            tile_size: int = 4
+    ) -> xr.Dataset:
 
         ref_data = self.reference_meta[{"samples": ref_ind}]
         ref_time = ref_data.time.data
@@ -756,7 +732,7 @@ class ArgosData(Dataset):
             d_t = (mw_data.time - ref_data.time).data
             valid_mw = mw_data.availability.data * (np.abs(d_t) < self.time_window)
             mw_cells = list(zip(*np.where(valid_mw)))
-            sze = 4
+            sze = tile_size
             mw_cells = {
                 (cell[1], cell[2]): cell[0] for cell in mw_cells
                 if sze // 2 <= cell[1] and cell[1] <= N_CELLS_LAT - sze // 2
@@ -827,7 +803,8 @@ class ArgosData(Dataset):
             self,
             output_path: Path,
             start_time: np.datetime64,
-            end_time: np.datetime64
+            end_time: np.datetime64,
+            subsample: int = 10
     ):
         from numcodecs.zarr3 import Blosc
         output_path = Path(output_path)
@@ -835,27 +812,34 @@ class ArgosData(Dataset):
         compressor = Blosc(cname="zstd", clevel=4)
         encoding = {
             "obs_geo": {
-                "chunks": (1, 16, 320, 320),
-                "dtype": "float32",
-                "compressor": compressor
-            },
-            "obs_mw":  {
-                "chunks": (1, 15, 160, 160),
-                "dtype": "float32",
-                "compressor": compressor
+                "chunks": (1, N_GEO_SLOTS, 320, 320),
+                "compressors": compressor,
+                "dtype": "int16",
+                "scale_factor": 0.01,
+                "_FillValue": np.int16(-32768),
             },
             "surface_precip":  {
                 "chunks": (1, 160, 160),
-                "dtype": "float32",
-                "compressor": compressor
+                "compressors": compressor,
+                "dtype": "uint16",
+                "scale_factor": 0.01,
+                "_FillValue": np.uint16(2 ** 16 - 1),
             },
+            "obs_mw": {
+                "chunks": (1, N_MW_SLOTS, 160, 160),
+                "compressors": compressor,
+                "dtype": "int16",
+                "scale_factor": 0.01,
+                "_FillValue": np.int16(-32768),
+            }
         }
+
         ref_meta = self.reference_meta
         ref_time = ref_meta.time
         in_range = (start_time <= ref_time) * (ref_time < end_time)
         ref_inds = sorted(list(np.unique(np.where(in_range.data)[0])))
         for ref_ind in tqdm(ref_inds, "Extracting Training Samples"):
-            samples = self.extract_matches_mw(ref_ind)
+            samples = self.extract_matches_mw(ref_ind, tile_size=6, subsample=subsample)
             if samples is not None:
                 if output_path.exists():
                     samples.to_zarr(
@@ -880,44 +864,133 @@ class ArgosData(Dataset):
         lon_min, lat_min, lon_max, lat_max = bounds
         ref_meta = self.reference_meta
 
-        lon_mask = (lon_min <= ref_meta.longitude) * (ref_meta.longitude <= lon_max)
+        lons = np.linspace(-180, 180, 181)
+        lats = np.linspace(90, -90, 91)
+
+        lon_mask = (lon_min <= lons) * (lons <= lon_max)
         lon_inds = np.where(lon_mask.data)[0]
-        lon_start = lon_inds[0]
-        lon_end = max(0, lon_inds[-1] - 1)
+        lon_start = max(0, lon_inds[0] - 1)
+        lon_end = min(ref_meta.lon_cell.size - 1, lon_inds[-1] + 1)
 
-        lat_mask = (lat_min <= ref_meta.latitude) * (ref_meta.latitude <= lat_max)
+        lat_mask = (lat_min <= lats) * (lats <= lat_max)
         lat_inds = np.where(lat_mask.data)[0]
-        lat_start = lat_inds[0]
-        lat_end = max(0, lat_inds[-1] - 1)
+        lat_start = max(0, lat_inds[0] - 1)
+        lat_end = min(ref_meta.lat_cell.size - 1, lat_inds[-1] + 1)
 
-        times = time + 2.0 * self.time_window * np.arange(0, n_steps + 1)
+        times = time - 2.0 * self.time_window * np.arange(0, n_steps + 1)
         time_max = times[0] + self.time_window
         time_min = times[-1] - self.time_window
-
-        obs_geo = []
-        obs_mw = []
 
         mw_meta = {}
         lon_slc = slice(lon_start, lon_end)
         lat_slc = slice(lat_start, lat_end)
         for sat, data in self.microwave_meta.items():
-            inds = (start_ref < data.time_max) * (data.time_min < end_ref)
+            inds = (time_min < data.time_max) * (data.time_min < time_max)
             data = data[{"samples": inds, "lon_cell": lon_slc, "lat_cell": lat_slc}]
             mw_meta[sat] = data
 
         geo_avail = []
         for geo_sat in self.input_satellites:
+            if not geo_sat in self.geo_meta:
+                continue
             geo_data = self.geo_meta[geo_sat]
             geo_slice = (
                 ((times[0] - self.time_window) < geo_data.time.data) *
                 (geo_data.time.data < (times[0] + self.time_window))
             )
             geo_data = geo_data[{"samples": geo_slice, "lon_cell": lon_slc, "lat_cell": lat_slc}]
-            geo_avail.append(geo_data[{"samples": 0}].availability.data.sum())
+            if 0 < geo_data.samples.size:
+                geo_avail.append(geo_data[{"samples": 0}].availability.data.sum())
+            else:
+                geo_avail.append(0)
 
-        return np.array(geo_avail)
+        geo_ind = np.argmax(geo_avail)
+        geo_sat = self.input_satellites[geo_ind]
+        geo_data = self.geo_meta[geo_sat]
+        geo_slice = (
+            ((times[-1] - self.time_window) < geo_data.time.data) *
+            (geo_data.time.data < (times[0] + self.time_window))
+        )
+        geo_data = geo_data[{"samples": geo_slice, "lon_cell": lon_slc, "lat_cell": lat_slc}]
 
+        obs_geo = []
+        time_geo = []
+        obs_mw = []
+        time_mw = []
 
+        for step, slot_time in enumerate(times):
+
+            print(time, slot_time)
+            slot_min = slot_time - self.time_window
+            slot_max = slot_time + self.time_window
+
+            d_t = np.abs(geo_data.time.data - slot_time)
+            geo_ind = np.argmin(d_t)
+            if d_t[geo_ind] <= self.time_window:
+                geo_file = geo_data.filename.data[geo_ind]
+                geo_time = geo_data.time.data[geo_ind]
+                lat_slc_geo = slice(GEO_CELL * lat_slc.start, GEO_CELL * lat_slc.stop)
+                lon_slc_geo = slice(GEO_CELL * lon_slc.start, GEO_CELL * lon_slc.stop)
+                obs = self.load_geo_obs_slc(
+                    self.path / geo_sat / geo_file,
+                    lat_slc_geo,
+                    lon_slc_geo
+                )
+                obs = slot_observations(obs, geo_sat)
+            else:
+                obs = np.nan * np.zeros_like(obs_geo[-1])
+
+            obs_geo.append(obs)
+            time_geo.append(geo_time)
+
+            M, N = obs.shape[1:]
+            obs_mw_s = np.nan * np.zeros((N_MW_SLOTS, M // 2, N // 2))
+            mw_time = np.datetime64("NAT", "ns")
+
+            for mw_sat, data in mw_meta.items():
+
+                d_t = np.abs(slot_time - data.time.data)
+                mw_inds = np.where(d_t < self.time_window)[0]
+                if len(mw_inds) == 0:
+                    continue
+                slot_data = data[{"samples": mw_inds[0]}]
+                mw_file = slot_data.filename.data
+                slot_times = slot_data.time.data
+                mw_time = slot_times[np.isfinite(slot_times)][0]
+
+                lat_slc_mw = slice(MW_CELL * lat_slc.start, MW_CELL * lat_slc.stop)
+                lon_slc_mw = slice(MW_CELL * lon_slc.start, MW_CELL * lon_slc.stop)
+
+                obs_s = slot_observations(
+                    self.load_mw_obs_slc(self.path / mw_sat / mw_file, lat_slc_mw, lon_slc_mw),
+                    mw_sat
+                )
+                new = np.isnan(obs_mw_s) * np.isfinite(obs_s)
+                obs_mw_s[new] = obs_s[new]
+
+            time_mw.append(mw_time)
+            obs_mw.append(obs_mw_s)
+
+        obs_geo = np.stack(obs_geo, axis=1)
+        time_geo = np.stack(time_mw)
+        obs_mw = np.stack(obs_mw, axis=1)
+        time_mw = np.stack(time_mw)
+
+        inpt = {
+            "geo": obs_geo,
+            "time_geo": time_geo,
+            "mw": obs_mw,
+            "time_mw": time_mw
+        }
+
+        lat_slc_mw = slice(MW_CELL * lat_slc.start, MW_CELL * lat_slc.stop)
+        lon_slc_mw = slice(MW_CELL * lon_slc.start, MW_CELL * lon_slc.stop)
+        grid = get_default_grid()[::2, ::2]
+        lons, lats = grid[lat_slc_mw, lon_slc_mw].get_lonlats()
+        inpt["longitude"] = lons
+        inpt["latitude"] = lats
+
+        return inpt
 
 
     # ------------------------------------------------------------------
@@ -1053,15 +1126,9 @@ class ArgosData(Dataset):
         meta = self._read_index(name)
         if meta is None:
             files = self._list_stores(name)
-            if not files:
-                raise FileNotFoundError(
-                    f"No reference '.zarr' stores found in '{self.path / name}'."
-                )
             meta = self._compute_reference_meta(name, files)
             self._write_index(name, meta)
             self._write_stats(name, meta)
-        if meta.sizes["samples"] == 0:
-            raise FileNotFoundError("No reference '.zarr' stores found.")
         return meta
 
     @cached_property
@@ -1141,6 +1208,7 @@ class ArgosData(Dataset):
                 times = raw.astype("datetime64[ns]")
                 # A scan time of 0 (the epoch) marks cells without data.
                 times[raw == 0] = np.datetime64("NaT")
+                max_time = times[np.isfinite(times)].max()
             except Exception as exc:  # noqa: BLE001 - skip unreadable stores.
                 LOGGER.warning("Skipping reference store '%s': %s", rec, exc)
                 continue
@@ -1273,17 +1341,11 @@ class ArgosData(Dataset):
                 if path.exists():
                     path.unlink()
                     LOGGER.info("Removed cached file '%s'.", path)
-        sample_cache = self._samples_cache_path
-        if sample_cache.exists():
-            sample_cache.unlink()
-            LOGGER.info("Removed cached sample index '%s'.", sample_cache)
         for attr in (
             "geo_meta", "microwave_meta", "reference_meta",
-            "samples", "_reference_grid",
+            "_reference_grid",
         ):
             self.__dict__.pop(attr, None)
-        # Trigger recomputation (and re-caching) of the sample index.
-        self.samples
 
     @cached_property
     def _reference_grid(self) -> Tuple[np.ndarray, np.ndarray]:
@@ -1297,1310 +1359,6 @@ class ArgosData(Dataset):
             np.asarray(store["longitude"][:]).astype(np.float32),
         )
 
-    # ------------------------------------------------------------------
-    # Sample enumeration
-    # ------------------------------------------------------------------
-    @cached_property
-    def _samples_cache_path(self) -> Path:
-        """Path of the on-disk sample-index cache under ``.argos/``."""
-        key = "|".join(
-            [
-                "v3",  # cache format version (bump to invalidate old caches)
-                ",".join(self.input_satellites),
-                ",".join(self.microwave_satellites),
-                self.reference_name,
-                str(int(self.time_window.astype("int64"))),
-                str(self.require_both_inputs),
-            ]
-        )
-        digest = hashlib.md5(key.encode()).hexdigest()[:12]
-        return self.path / ".argos" / f"samples_{digest}.npz"
-
-    @cached_property
-    def samples(self) -> _SampleIndex:
-        """
-        Compact index of all training samples (see :class:`_SampleIndex`).
-
-        One sample per reduced-resolution reference cell that has valid reference
-        data and at least one matching input (or both if ``require_both_inputs``).
-        Built once from the metadata indices and cached to ``samples_<hash>.npz``;
-        subsequent constructions and ``DataLoader`` workers load that compact
-        cache directly, without re-reading the large per-sensor index files.
-        """
-        path = self._samples_cache_path
-        if path.exists():
-            LOGGER.info("Loading cached sample index from '%s'.", path)
-            return _SampleIndex.load(path)
-        samples = self._build_samples()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        samples.save(path)
-        LOGGER.info("Wrote sample index cache to '%s'.", path)
-        return samples
-
-    def _build_samples(self) -> _SampleIndex:
-        """Enumerate samples from the metadata indices (the slow, one-off path)."""
-        window = self.time_window
-
-        # Per-satellite input arrays (geo and microwave), with a per-file time
-        # span used to pre-filter candidates.
-        inputs = {
-            sat: self._sensor_arrays(meta)
-            for sat, meta in {**self.geo_meta, **self.microwave_meta}.items()
-        }
-        sensors = list(inputs)
-        n_sensors = len(sensors)
-        groups = np.array([self._satellite_group[s] for s in sensors])
-        geo_cols = list(np.where(groups == "geo")[0])
-        mw_cols = list(np.where(groups == "mw")[0])
-
-        ref = self.reference_meta
-        ref_avail = ref["availability"].values.astype(bool)
-        ref_time = ref["time"].values
-
-        coords_blocks, ref_blocks, file_blocks, time_blocks = [], [], [], []
-        for ref_idx in tqdm(
-            range(ref_avail.shape[0]), desc="Building samples", unit="granule"
-        ):
-            r_avail = ref_avail[ref_idx]
-            r_time = ref_time[ref_idx]
-            valid = r_time[r_avail & ~np.isnat(r_time)]
-            if valid.size == 0:
-                continue
-            tmin, tmax = valid.min(), valid.max()
-
-            # For each sensor, pick the file that best matches this granule and
-            # keep its per-cell joint availability (valid in both, in time).
-            masks: Dict[int, np.ndarray] = {}
-            best_k: Dict[int, int] = {}
-            for col, sensor in enumerate(sensors):
-                info = inputs[sensor]
-                candidates = np.where(
-                    (info["tmax"] >= tmin - window) & (info["tmin"] <= tmax + window)
-                )[0]
-                best_matched, best_idx, best_score = None, -1, 0
-                for k in candidates:
-                    matched = (
-                        r_avail
-                        & info["availability"][k]
-                        & (np.abs(r_time - info["time"][k]) <= window)
-                    )
-                    score = matched.sum()
-                    if score > best_score:
-                        best_matched, best_idx, best_score = matched, k, score
-                if best_matched is not None:
-                    masks[col] = best_matched
-                    best_k[col] = best_idx
-            if not masks:
-                continue
-
-            # Every reference cell with at least one matching input is a sample.
-            any_matched = np.zeros((N_CELLS_LAT, N_CELLS_LON), dtype=bool)
-            for matched in masks.values():
-                any_matched |= matched
-            cells = np.argwhere(any_matched)
-            if cells.size == 0:
-                continue
-            rows, cols = cells[:, 0], cells[:, 1]
-            sensor_file = np.full((cells.shape[0], n_sensors), -1, dtype=np.int32)
-            for col, matched in masks.items():
-                sensor_file[matched[rows, cols], col] = best_k[col]
-
-            if self.require_both_inputs:
-                has_geo = (sensor_file[:, geo_cols] >= 0).any(axis=1)
-                has_mw = (sensor_file[:, mw_cols] >= 0).any(axis=1)
-                keep = has_geo & has_mw
-                if not keep.any():
-                    continue
-                cells, sensor_file = cells[keep], sensor_file[keep]
-
-            coords_blocks.append(
-                (cells * OBS_CELL + OBS_CELL // 2).astype(np.int32)
-            )
-            ref_blocks.append(np.full(cells.shape[0], ref_idx, dtype=np.int32))
-            file_blocks.append(sensor_file)
-            # The reference cell's actual scan time (not the granule filename).
-            time_blocks.append(r_time[cells[:, 0], cells[:, 1]])
-
-        if coords_blocks:
-            coords = np.concatenate(coords_blocks)
-            ref_file = np.concatenate(ref_blocks)
-            sensor_file = np.concatenate(file_blocks)
-            ref_time = np.concatenate(time_blocks)
-        else:
-            coords = np.empty((0, 2), dtype=np.int32)
-            ref_file = np.empty((0,), dtype=np.int32)
-            sensor_file = np.empty((0, n_sensors), dtype=np.int32)
-            ref_time = np.empty((0,), dtype="datetime64[ns]")
-
-        samples = _SampleIndex(
-            coords=coords,
-            ref_file=ref_file,
-            ref_time=ref_time,
-            sensor_file=sensor_file,
-            sensors=np.array(sensors),
-            groups=groups,
-            filenames={
-                s: np.asarray(inputs[s]["filename"]).astype(str) for s in sensors
-            },
-            ref_filenames=np.asarray(ref["filename"].values).astype(str),
-            norm_stats=self._compute_normalization_stats(),
-        )
-        LOGGER.info(
-            "Built %d samples from %d reference and %d input stores.",
-            len(samples),
-            ref_avail.shape[0],
-            sum(inputs[s]["filename"].shape[0] for s in sensors),
-        )
-        # The heavy metadata is no longer needed once the compact index is built.
-        for attr in ("geo_meta", "microwave_meta", "reference_meta"):
-            self.__dict__.pop(attr, None)
-        return samples
-
-    def _sensor_arrays(self, meta: xr.Dataset) -> Dict[str, np.ndarray]:
-        """
-        Convert one sensor's metadata into matching arrays.
-
-        Returns the ``availability`` ``(n, 90, 180)`` and ``time`` (``(n,)`` for
-        geo or ``(n, 90, 180)`` for microwave) arrays, the ``filename`` array
-        (``str``; the full path is built on the fly via :meth:`_store_path`), and
-        the per-file time span (``tmin``/``tmax``) used to pre-filter candidates.
-        """
-        availability = meta["availability"].values.astype(bool)
-        time = meta["time"].values
-        filename = meta["filename"].values
-        if time.ndim == 1:
-            # Geostationary: a single acquisition time per file.
-            tmin = tmax = time
-        else:
-            # Microwave/reference: a per-cell scan time, reduced per file.
-            tmin = np.full(len(time), np.datetime64("NaT"), dtype="datetime64[ns]")
-            tmax = tmin.copy()
-            for i in range(len(time)):
-                valid = time[i][availability[i] & ~np.isnat(time[i])]
-                if valid.size:
-                    tmin[i], tmax[i] = valid.min(), valid.max()
-        return {
-            "availability": availability,
-            "time": time,
-            "filename": filename,
-            "tmin": tmin,
-            "tmax": tmax,
-        }
-
-    # ------------------------------------------------------------------
-    # Super-cell iteration
-    # ------------------------------------------------------------------
-    def iter_reference_super_cells(
-        self,
-        *,
-        subsample: int = 16,
-        rng: Optional[Union[int, "np.random.Generator"]] = None,
-        start_time: Optional[Union[str, "np.datetime64"]] = None,
-        end_time: Optional[Union[str, "np.datetime64"]] = None,
-    ) -> Iterator[Tuple[Tuple[int, int], "np.datetime64"]]:
-        """
-        Iterate over availability cells that anchor a valid reference estimate.
-
-        For each reference granule the function finds every availability cell
-        (on the 90×180 grid) that has both a ``True`` availability flag and a
-        non-NaT per-cell scan time.  Each such cell is a candidate anchor for
-        a 4×4 super-cell sample window (160×160 reference pixels, 320×320 geo
-        pixels) centred on that cell.  A random fraction ``1/subsample`` of
-        the candidates is kept; the default of 16 gives roughly one anchor per
-        4×4 block, i.e. approximately non-overlapping windows.
-
-        Args:
-            subsample: Keep each valid cell independently with probability
-                ``1/subsample``.  Default 16.
-            rng: :class:`numpy.random.Generator` or integer seed.  ``None``
-                uses :func:`numpy.random.default_rng`.
-            start_time: Optional lower bound on the per-cell scan time
-                (inclusive).  Anything accepted by ``numpy.datetime64``.
-            end_time: Optional upper bound on the per-cell scan time
-                (inclusive).
-
-        Yields:
-            ``((row, col), scan_time)`` — the availability-cell coordinate on
-            the 90×180 grid and the per-cell reference scan time
-            (``datetime64[ns]``).
-        """
-        rng = np.random.default_rng(rng)
-        t_start = np.datetime64(start_time, "ns") if start_time is not None else None
-        t_end = np.datetime64(end_time, "ns") if end_time is not None else None
-
-        ref = self.reference_meta
-        avail = ref["availability"].values.astype(bool)  # (n_files, 90, 180)
-        times = ref["time"].values                        # (n_files, 90, 180)
-        valid = avail & ~np.isnat(times)
-        if t_start is not None:
-            valid &= times >= t_start
-        if t_end is not None:
-            valid &= times <= t_end
-
-        fs, rows, cols = np.where(valid)
-        if fs.size == 0:
-            return
-        if subsample > 1:
-            keep = rng.random(fs.size) < (1.0 / subsample)
-            fs, rows, cols = fs[keep], rows[keep], cols[keep]
-
-        for f, r, c in tqdm(
-            zip(fs.tolist(), rows.tolist(), cols.tolist()),
-            desc="Iterating reference super-cells",
-            total=fs.size,
-            unit="cell",
-        ):
-            yield (r, c), times[f, r, c]
-
-    def find_slot_observations(
-        self,
-        cell: Tuple[int, int],
-        scan_time: "np.datetime64",
-        slot: int,
-        step: np.timedelta64 = np.timedelta64(20, "m"),
-        super_cell: int = 1,
-    ) -> Dict[str, List[Path]]:
-        """
-        Find available geo and MW observation files for a cell and temporal slot.
-
-        Slot 0 is the coincident slot — files whose acquisition time (geo) or
-        per-cell scan time (MW) falls within ``time_window`` of ``scan_time``.
-        Positive slot indices step back in time by ``step`` each: slot *s*
-        targets time ``scan_time - s * step``.
-
-        Args:
-            cell: Availability-cell coordinate ``(row, col)`` on the 90×180 grid.
-            scan_time: Reference per-cell scan time (from the iterator) for slot 0.
-            slot: Non-negative temporal slot index.
-            step: Time between consecutive slots (default 20 minutes).
-            super_cell: Side length in availability cells of the spatial search
-                window centred on ``cell``.  ``1`` checks only the anchor cell;
-                odd values like ``5`` or ``7`` extend the search so that files
-                covering any part of the super-cell are included.
-
-        Returns:
-            ``{"geo": [...], "mw": [...]}`` — for each group a list of
-            :class:`~pathlib.Path` objects pointing to matching ``.zarr`` stores,
-            ordered from highest to lowest satellite priority.  Files from the
-            same satellite are further sorted by the minimum temporal offset
-            between the slot target and any valid cell in the search window.
-        """
-        row, col = int(cell[0]), int(cell[1])
-        target = np.datetime64(scan_time, "ns") - slot * np.timedelta64(step, "ns")
-        window = self.time_window
-
-        half = super_cell // 2
-        r0 = max(0, row - half)
-        r1 = min(N_CELLS_LAT, row + half + 1)
-        c0 = max(0, col - half)
-        c1 = min(N_CELLS_LON, col + half + 1)
-
-        def _ns(delta: np.timedelta64) -> int:
-            return int(delta / np.timedelta64(1, "ns"))
-
-        geo_candidates: List[Tuple[int, int, Path]] = []
-        for sat_name, meta in self.geo_meta.items():
-            priority = get_satellite(sat_name).priority
-            file_times = meta["time"].values                                           # (n_files,)
-            region_avail = meta["availability"].values[:, r0:r1, c0:c1].astype(bool).any(axis=(1, 2))
-            deltas = np.abs(file_times - target)
-            for idx in np.where(region_avail & (deltas <= window))[0]:
-                path = self._store_path(sat_name, meta["filename"].values[idx])
-                geo_candidates.append((-priority, _ns(deltas[idx]), path))
-        geo_candidates.sort(key=lambda t: (t[0], t[1]))
-
-        mw_candidates: List[Tuple[int, int, Path]] = []
-        for sat_name, meta in self.microwave_meta.items():
-            priority = get_satellite(sat_name).priority
-            region_avail = meta["availability"].values[:, r0:r1, c0:c1].astype(bool)  # (n, h, w)
-            region_times = meta["time"].values[:, r0:r1, c0:c1]                        # (n, h, w)
-            valid = region_avail & ~np.isnat(region_times)
-            for idx in np.where(valid.any(axis=(1, 2)))[0]:
-                cell_deltas = np.abs(region_times[idx][valid[idx]] - target)
-                if (cell_deltas <= window).any():
-                    path = self._store_path(sat_name, meta["filename"].values[idx])
-                    mw_candidates.append((-priority, _ns(cell_deltas.min()), path))
-        mw_candidates.sort(key=lambda t: (t[0], t[1]))
-
-        return {
-            "geo": [p for _, _, p in geo_candidates],
-            "mw": [p for _, _, p in mw_candidates],
-        }
-
-    def plot_sample(
-        self,
-        cell: Tuple[int, int],
-        scan_time: "np.datetime64",
-        slot: int = 0,
-        geo_channels: Tuple[int, ...] = (1, 6, 12, 7),
-        mw_channels: Tuple[int, ...] = (0, 2, 6, 9),
-        layer: int = 0,
-        step: np.timedelta64 = np.timedelta64(20, "m"),
-    ) -> "matplotlib.figure.Figure":
-        """
-        Plot geo channels, MW channels and reference precipitation for a sample.
-
-        Three-row figure:
-
-        * **Row 0** — four geostationary images (``geo_channels`` slot indices)
-          with satellite name and filename to the left.
-        * **Row 1** — four microwave images (``mw_channels`` slot indices) with
-          satellite name, filename and per-cell scan time to the left.
-        * **Row 2** — surface precipitation from the reference dataset.
-
-        The suptitle shows the reference scan time and, when ``slot > 0``, the
-        target time for the slot.  ``layer`` selects which file to display when
-        multiple files match; it is clamped to the last available file.
-
-        Args:
-            cell: Availability-cell coordinate ``(row, col)`` on the 90×180 grid.
-            scan_time: Reference per-cell scan time (slot-0 anchor, from the
-                iterator).
-            slot: Temporal slot index (0 = coincident; higher = further back).
-            geo_channels: Four geo slot indices to display (default: red,
-                shortwave IR, clean IR window, upper WV).
-            mw_channels: Four MW slot indices to display (default: 19V, 23V,
-                89V, 183±1).
-            layer: Index into the priority-sorted file list returned by
-                :meth:`find_slot_observations` (clamped to last element).
-            step: Time between consecutive slots (default 20 minutes).
-
-        Returns:
-            The :class:`matplotlib.figure.Figure`.
-        """
-        import matplotlib.pyplot as plt
-        import matplotlib.gridspec as gridspec
-
-        row, col = int(cell[0]), int(cell[1])
-
-        # 4×4 super-cell pixel windows, clamped to global grid bounds.
-        obs_size = 4 * OBS_CELL   # 320 geo pixels
-        ref_size = 4 * REF_CELL   # 160 reference pixels
-        obs_r0 = min(max((row - 2) * OBS_CELL, 0), N_CELLS_LAT * OBS_CELL - obs_size)
-        obs_c0 = min(max((col - 2) * OBS_CELL, 0), N_CELLS_LON * OBS_CELL - obs_size)
-        ref_r0 = obs_r0 // RESOLUTION_RATIO
-        ref_c0 = obs_c0 // RESOLUTION_RATIO
-
-        # Resolve geo / MW files for this slot.
-        obs = self.find_slot_observations(cell, scan_time, slot, step=step)
-        geo_list, mw_list = obs["geo"], obs["mw"]
-        geo_path = geo_list[min(layer, len(geo_list) - 1)] if geo_list else None
-        mw_path = mw_list[min(layer, len(mw_list) - 1)] if mw_list else None
-
-        # Resolve the reference file from scan_time.
-        ref_meta = self.reference_meta
-        cell_times = ref_meta["time"].values[:, row, col]
-        matches = np.where(cell_times == np.datetime64(scan_time, "ns"))[0]
-        ref_path = (
-            self._store_path(
-                self.reference_name,
-                str(ref_meta["filename"].values[matches[0]]),
-            )
-            if matches.size > 0 else None
-        )
-
-        # Layout: narrow text column (0) + 4 image columns (1–4).
-        fig = plt.figure(figsize=(17, 11))
-        gs = gridspec.GridSpec(
-            3, 5, figure=fig,
-            width_ratios=[1.4, 3, 3, 3, 3],
-            hspace=0.45, wspace=0.25,
-        )
-        title = f"Reference time: {str(np.datetime64(scan_time, 's'))}"
-        if slot > 0:
-            target = np.datetime64(scan_time, "ns") - slot * np.timedelta64(step, "ns")
-            title += f"   |   Slot {slot} → {str(np.datetime64(target, 's'))}"
-        fig.suptitle(title, fontsize=11)
-
-        # ---- Row 0: geostationary channels ----
-        ax_lbl = fig.add_subplot(gs[0, 0])
-        ax_lbl.axis("off")
-        if geo_path is not None:
-            sat_name = geo_path.parent.name
-            raw = self._load_obs(geo_path, obs_r0, obs_c0, obs_size)
-            slotted = slot_observations(raw, sat_name)
-            ax_lbl.text(
-                0.5, 0.5,
-                f"{sat_name}\n{geo_path.name}",
-                ha="center", va="center", fontsize=7, rotation=90,
-                transform=ax_lbl.transAxes,
-            )
-            for i, ch in enumerate(geo_channels):
-                ax = fig.add_subplot(gs[0, i + 1])
-                data = (
-                    slotted[ch]
-                    if ch < slotted.shape[0]
-                    else np.full(slotted.shape[1:], np.nan)
-                )
-                ax.imshow(data, cmap="gray", origin="upper", aspect="auto",
-                          interpolation="nearest")
-                lbl = SLOT_NAMES[ch] if ch < len(SLOT_NAMES) else f"slot {ch}"
-                ax.set_title(f"{ch}: {lbl}", fontsize=8)
-                ax.set_xticks([])
-                ax.set_yticks([])
-        else:
-            ax_lbl.text(0.5, 0.5, "No geo\ndata", ha="center", va="center",
-                        fontsize=9, transform=ax_lbl.transAxes)
-            for i in range(4):
-                fig.add_subplot(gs[0, i + 1]).axis("off")
-
-        # ---- Row 1: microwave channels ----
-        ax_lbl = fig.add_subplot(gs[1, 0])
-        ax_lbl.axis("off")
-        if mw_path is not None:
-            sat_name = mw_path.parent.name
-            label_parts = [sat_name, mw_path.name]
-            mw_meta = self.microwave_meta.get(sat_name)
-            if mw_meta is not None:
-                filenames = [self._as_str(f) for f in mw_meta["filename"].values]
-                try:
-                    fidx = filenames.index(mw_path.name)
-                    t = mw_meta["time"].values[fidx, row, col]
-                    if not np.isnat(t):
-                        label_parts.append(str(np.datetime64(t, "s")))
-                except ValueError:
-                    pass
-            ax_lbl.text(
-                0.5, 0.5,
-                "\n".join(label_parts),
-                ha="center", va="center", fontsize=7, rotation=90,
-                transform=ax_lbl.transAxes,
-            )
-            raw = self._load_mw_obs(mw_path, ref_r0, ref_c0, ref_size)
-            slotted = slot_observations(raw, sat_name)
-            for i, ch in enumerate(mw_channels):
-                ax = fig.add_subplot(gs[1, i + 1])
-                data = (
-                    slotted[ch]
-                    if ch < slotted.shape[0]
-                    else np.full(slotted.shape[1:], np.nan)
-                )
-                ax.imshow(data, cmap="viridis", origin="upper", aspect="auto",
-                          interpolation="nearest")
-                lbl = MW_SLOT_NAMES[ch] if ch < len(MW_SLOT_NAMES) else f"slot {ch}"
-                ax.set_title(f"{ch}: {lbl}", fontsize=8)
-                ax.set_xticks([])
-                ax.set_yticks([])
-        else:
-            ax_lbl.text(0.5, 0.5, "No MW\ndata", ha="center", va="center",
-                        fontsize=9, transform=ax_lbl.transAxes)
-            for i in range(4):
-                fig.add_subplot(gs[1, i + 1]).axis("off")
-
-        # ---- Row 2: reference precipitation ----
-        for i in range(1, 5):
-            fig.add_subplot(gs[2, i]).axis("off")
-        ax_ref = fig.add_subplot(gs[2, 1])
-        if ref_path is not None:
-            sp = self._load_reference(ref_path, ref_r0, ref_c0, ref_size)
-            im = ax_ref.imshow(sp, cmap="Blues", origin="upper", aspect="auto",
-                               vmin=0, interpolation="nearest")
-            plt.colorbar(im, ax=ax_ref, label="mm/h", fraction=0.015, pad=0.02)
-            ax_ref.set_title(
-                f"Surface precipitation ({self.reference_name})", fontsize=9
-            )
-        else:
-            ax_ref.text(0.5, 0.5, "No reference data", ha="center", va="center",
-                        fontsize=10, transform=ax_ref.transAxes)
-        ax_ref.set_xticks([])
-        ax_ref.set_yticks([])
-
-        return fig
-
-    # ------------------------------------------------------------------
-    # Sample loading
-    # ------------------------------------------------------------------
-    @staticmethod
-    def _load_obs(path: Path, r0: int, c0: int, size: int) -> np.ndarray:
-        """Load and decode an observation patch (``255`` -> ``NaN``)."""
-        store = zarr.open_group(str(path), mode="r")
-        obs = np.asarray(store["obs"][:, r0 : r0 + size, c0 : c0 + size])
-        offsets = np.asarray(
-            store.attrs.get("offsets", np.zeros(obs.shape[0])), dtype=np.float32
-        )
-        fill = store.attrs.get("fill_value", 255)
-        obs_f = obs.astype(np.float32) + offsets[:, None, None]
-        obs_f[obs == fill] = np.nan
-        return obs_f
-
-    @staticmethod
-    def _load_mw_obs(path: Path, r0: int, c0: int, size: int) -> np.ndarray:
-        """Load and decode a microwave observation patch (fill -> ``NaN``)."""
-        store = zarr.open_group(str(path), mode="r")
-        obs = np.asarray(store["obs"][:, r0 : r0 + size, c0 : c0 + size])
-        scale = float(store.attrs.get("scale_factor", 0.1))
-        fill = store.attrs.get("fill_value", -1)
-        obs_f = obs.astype(np.float32) * scale
-        obs_f[obs == fill] = np.nan
-        return obs_f
-
-    @staticmethod
-    def _load_reference(path: Path, r0: int, c0: int, size: int) -> np.ndarray:
-        """Load and decode a surface-precipitation patch (fill -> ``NaN``)."""
-        store = zarr.open_group(str(path), mode="r")
-        sp = np.asarray(
-            store["surface_precip"][r0 : r0 + size, c0 : c0 + size]
-        )
-        scale = float(store.attrs.get("scale_factor", 0.02))
-        fill = store.attrs.get("fill_value", -1)
-        sp_f = sp.astype(np.float32) * scale
-        sp_f[sp == fill] = np.nan
-        return sp_f
-
-    @staticmethod
-    def _scale_to_unit(array: np.ndarray, stats: Dict[str, np.ndarray]) -> np.ndarray:
-        """Scale ``(channel, ...)`` observations to ``[-1, 1]`` using min/max stats."""
-        lower = stats["min"][:, None, None]
-        rng = stats["max"][:, None, None] - lower
-        # Leave channels without valid statistics (e.g. never-observed) as is.
-        valid = np.isfinite(lower) & np.isfinite(rng) & (rng > 0)
-        lower = np.where(valid, lower, 0.0)
-        rng = np.where(valid, rng, 1.0)
-        return -1.0 + 2.0 * ((array - lower) / rng).astype(np.float32)
-
-    def _normalize(self, array: np.ndarray, sensor: str) -> np.ndarray:
-        """Scale a sensor's ``(channel, ...)`` observations to ``[-1, 1]``."""
-        stats = self.normalization_stats.get(self._sensor_type(sensor))
-        if stats is None:
-            return array
-        return self._scale_to_unit(array, stats)
-
-    def __len__(self) -> int:
-        return len(self.samples)
-
-    def __getitem__(
-        self, index: int
-    ) -> Tuple[Dict[str, object], torch.Tensor]:
-        si = self.samples
-        row_c, col_c = int(si.coords[index, 0]), int(si.coords[index, 1])
-        latitude, longitude = self._reference_grid
-
-        # Randomly jitter the tile center (kept aligned between the input and
-        # reference grids), then derive the crop windows.
-        obs_size = self.tile_size * RESOLUTION_RATIO
-        obs_rows, obs_cols = N_CELLS_LAT * OBS_CELL, N_CELLS_LON * OBS_CELL
-        if self.position_jitter > 0:
-            row_c += RESOLUTION_RATIO * np.random.randint(
-                -self.position_jitter, self.position_jitter + 1
-            )
-            col_c += RESOLUTION_RATIO * np.random.randint(
-                -self.position_jitter, self.position_jitter + 1
-            )
-        obs_r0 = min(max(row_c - obs_size // 2, 0), obs_rows - obs_size)
-        obs_c0 = min(max(col_c - obs_size // 2, 0), obs_cols - obs_size)
-        ref_r0, ref_c0 = obs_r0 // RESOLUTION_RATIO, obs_c0 // RESOLUTION_RATIO
-
-        # Reference surface precipitation (the target). The jittered crop can miss
-        # the (sparse) valid reference data, so fall back to a random sample if
-        # the target has no valid pixel.
-        reference = self._store_path(
-            self.reference_name, si.ref_filenames[si.ref_file[index]]
-        )
-        surface_precip = self._load_reference(
-            reference, ref_r0, ref_c0, self.tile_size
-        )
-        if not np.isfinite(surface_precip).any():
-            return self[np.random.randint(len(self))]
-
-        # For each input group, choose one of the available satellites weighted
-        # by priority and load its observations. ``"geo"`` is high resolution,
-        # ``"mw"`` is on the reference grid. When slotting, the observations
-        # are mapped onto the group's common slots; otherwise the raw tensor is
-        # returned under the satellite's name.
-        sensor_file = si.sensor_file[index]
-        obs = {}
-        for group, columns, loader, (r0, c0, size) in (
-            ("geo", si.geo_cols, self._load_obs, (obs_r0, obs_c0, obs_size)),
-            ("mw", si.mw_cols, self._load_mw_obs, (ref_r0, ref_c0, self.tile_size)),
-        ):
-            present = columns[sensor_file[columns] >= 0]
-            if present.size == 0:
-                continue
-            priorities = np.array(
-                [get_satellite(str(si.sensors[c])).priority for c in present],
-                dtype=float,
-            )
-            weights = priorities / priorities.sum()
-            col = int(np.random.choice(present, p=weights))
-            satellite = str(si.sensors[col])
-            filename = si.filenames[satellite][sensor_file[col]]
-            array = loader(self._store_path(satellite, filename), r0, c0, size)
-            if self.normalize:
-                array = self._normalize(array, satellite)
-            if self.slot_channels:
-                obs[group] = torch.from_numpy(slot_observations(array, satellite))
-            else:
-                obs[satellite] = torch.from_numpy(array)
-
-        inputs = {
-            **obs,
-            "coordinates": (int(row_c), int(col_c)),
-            "latitude": torch.from_numpy(
-                latitude[ref_r0 : ref_r0 + self.tile_size].copy()
-            ),
-            "longitude": torch.from_numpy(
-                longitude[ref_c0 : ref_c0 + self.tile_size].copy()
-            ),
-        }
-        return inputs, torch.from_numpy(surface_precip)
-
-    # ------------------------------------------------------------------
-    # Extraction
-    # ------------------------------------------------------------------
-    def _load_slotted(
-        self, si, index, col, loader, r0: int, c0: int, size: int
-    ) -> np.ndarray:
-        """Load, optionally normalize and slot one sensor's observation crop."""
-        sensor = str(si.sensors[col])
-        filename = si.filenames[sensor][si.sensor_file[index, col]]
-        array = loader(self._store_path(sensor, filename), r0, c0, size)
-        if self.normalize:
-            array = self._normalize(array, sensor)
-        return slot_observations(array, sensor)
-
-    @staticmethod
-    def _filename_time(filename) -> np.datetime64:
-        """Timestamp parsed from a store filename (``NaT`` if absent)."""
-        stamp = _parse_timestamp(Path(str(filename)))
-        return stamp if stamp is not None else np.datetime64("NaT")
-
-    def _scene_windows(self, si, index):
-        """Crop windows for a sample, with the random ``position_jitter`` applied."""
-        obs_size = self.tile_size * RESOLUTION_RATIO
-        obs_rows, obs_cols = N_CELLS_LAT * OBS_CELL, N_CELLS_LON * OBS_CELL
-        row_c, col_c = int(si.coords[index, 0]), int(si.coords[index, 1])
-        if self.position_jitter > 0:
-            row_c += RESOLUTION_RATIO * np.random.randint(
-                -self.position_jitter, self.position_jitter + 1
-            )
-            col_c += RESOLUTION_RATIO * np.random.randint(
-                -self.position_jitter, self.position_jitter + 1
-            )
-        obs_r0 = min(max(row_c - obs_size // 2, 0), obs_rows - obs_size)
-        obs_c0 = min(max(col_c - obs_size // 2, 0), obs_cols - obs_size)
-        ref_r0, ref_c0 = obs_r0 // RESOLUTION_RATIO, obs_c0 // RESOLUTION_RATIO
-        return row_c, col_c, obs_r0, obs_c0, ref_r0, ref_c0
-
-    @staticmethod
-    def _subsample(scenes, sampling_rate):
-        """Randomly keep a fraction ``sampling_rate`` of the enumerated scenes."""
-        if sampling_rate >= 1.0:
-            return scenes
-        if not 0.0 < sampling_rate <= 1.0:
-            raise ValueError("sampling_rate must be in (0, 1].")
-        keep = np.random.random(len(scenes)) < sampling_rate
-        return [scene for scene, take in zip(scenes, keep) if take]
-
-    def _enumerate_scenes(self, start_time, end_time):
-        """
-        Select samples within ``[start_time, end_time]`` and expand them into
-        ``(sample index, geo column, mw column)`` scenes -- one per matching
-        ``(geo, mw)`` sensor combination (``-1`` where a group is absent). Returns
-        the scene list and the per-sample reference times.
-        """
-        si = self.samples
-        # The reference cell's actual scan time (per-cell, not the granule
-        # filename time which can be ~90 min off within an orbit).
-        sample_times = si.ref_time
-        keep = np.ones(len(si), dtype=bool)
-        if start_time is not None:
-            keep &= sample_times >= np.datetime64(start_time)
-        if end_time is not None:
-            keep &= sample_times <= np.datetime64(end_time)
-
-        scenes = []
-        for index in np.where(keep)[0]:
-            sensor_file = si.sensor_file[index]
-            geo = [c for c in si.geo_cols if sensor_file[c] >= 0] or [-1]
-            mw = [c for c in si.mw_cols if sensor_file[c] >= 0] or [-1]
-            for geo_col in geo:
-                for mw_col in mw:
-                    if geo_col < 0 and mw_col < 0:
-                        continue
-                    scenes.append((int(index), int(geo_col), int(mw_col)))
-        return scenes, sample_times
-
-    def _mw_observations_by_cell(self, cells, sensor_column):
-        """
-        Microwave observations (from any sensor) covering each requested cell.
-
-        Returns ``{(ci, cj): [(scan_time, sensor_column, filename), ...]}``, built
-        from the microwave metadata indices -- the per-cell scan time is needed to
-        place each observation in the right temporal slot (the granule's filename
-        time is not the cell's observation time for a swath). This re-reads the
-        (large) microwave index files, so it is only used by the extraction.
-        """
-        by_cell = {cell: [] for cell in cells}
-        for sensor, meta in self.microwave_meta.items():
-            column = sensor_column.get(sensor)
-            if column is None:
-                continue
-            availability = meta["availability"].values.astype(bool)
-            scan_time = meta["time"].values
-            filenames = np.asarray(meta["filename"].values).astype(str)
-            for ci, cj in cells:
-                times = scan_time[:, ci, cj]
-                valid = availability[:, ci, cj] & ~np.isnat(times)
-                for f in np.where(valid)[0]:
-                    by_cell[(ci, cj)].append((times[f], column, filenames[f]))
-        return by_cell
-
-    def _write_scenes(self, output_path, scenes, sample_times) -> Path:
-        """Write single-observation scenes to a standalone ``.zarr`` store."""
-        from numcodecs.zarr3 import Blosc
-
-        output_path = Path(output_path)
-        si = self.samples
-        obs_size = self.tile_size * RESOLUTION_RATIO
-        n_scenes = len(scenes)
-        LOGGER.info("Extracting %d scenes to '%s'.", n_scenes, output_path)
-
-        compressor = Blosc(cname="zstd", clevel=4)
-        store = zarr.open_group(str(output_path), mode="w")
-        store.attrs["sensors"] = [str(s) for s in si.sensors]
-        store.attrs["groups"] = [str(g) for g in si.groups]
-        store.attrs["tile_size"] = self.tile_size
-        store.attrs["resolution_ratio"] = RESOLUTION_RATIO
-        store.attrs["normalized"] = self.normalize
-        store.attrs["time_units"] = "nanoseconds since 1970-01-01"
-
-        store.create_array(
-            "geo", shape=(n_scenes, N_SLOTS, obs_size, obs_size),
-            chunks=(1, N_SLOTS, obs_size, obs_size), dtype=np.float32,
-            fill_value=np.nan, compressors=compressor,
-            dimension_names=("scene", "geo_channel", "geo_y", "geo_x"),
-        )
-        store.create_array(
-            "mw", shape=(n_scenes, N_MW_SLOTS, self.tile_size, self.tile_size),
-            chunks=(1, N_MW_SLOTS, self.tile_size, self.tile_size), dtype=np.float32,
-            fill_value=np.nan, compressors=compressor,
-            dimension_names=("scene", "mw_channel", "y", "x"),
-        )
-        store.create_array(
-            "surface_precip", shape=(n_scenes, self.tile_size, self.tile_size),
-            chunks=(1, self.tile_size, self.tile_size), dtype=np.float32,
-            fill_value=np.nan, compressors=compressor,
-            dimension_names=("scene", "y", "x"),
-        )
-        store.create_array(
-            "coordinates", shape=(n_scenes, 2), dtype=np.int32,
-            dimension_names=("scene", "row_col"),
-        )
-        store.create_array(
-            "time", shape=(n_scenes,), dtype=np.int64, dimension_names=("scene",),
-        )
-        for name in ("geo_sensor", "mw_sensor"):
-            store.create_array(
-                name, shape=(n_scenes,), dtype=np.int16, fill_value=-1,
-                dimension_names=("scene",),
-            )
-
-        for i, (index, geo_col, mw_col) in enumerate(
-            tqdm(scenes, desc="Extracting scenes", unit="scene")
-        ):
-            row_c, col_c, obs_r0, obs_c0, ref_r0, ref_c0 = self._scene_windows(
-                si, index
-            )
-            store["surface_precip"][i] = self._load_reference(
-                self._store_path(
-                    self.reference_name, si.ref_filenames[si.ref_file[index]]
-                ),
-                ref_r0, ref_c0, self.tile_size,
-            )
-            if geo_col >= 0:
-                store["geo"][i] = self._load_slotted(
-                    si, index, geo_col, self._load_obs, obs_r0, obs_c0, obs_size
-                )
-                store["geo_sensor"][i] = geo_col
-            if mw_col >= 0:
-                store["mw"][i] = self._load_slotted(
-                    si, index, mw_col, self._load_mw_obs,
-                    ref_r0, ref_c0, self.tile_size,
-                )
-                store["mw_sensor"][i] = mw_col
-            store["coordinates"][i] = (row_c, col_c)
-            store["time"][i] = sample_times[index].astype("int64")
-
-        LOGGER.info("Wrote %d scenes to '%s'.", n_scenes, output_path)
-        return output_path
-
-    def extract_samples(
-        self,
-        output_path: Union[str, Path],
-        sampling_rate: float = 1.0,
-        start_time: Optional[Union[str, np.datetime64]] = None,
-        end_time: Optional[Union[str, np.datetime64]] = None,
-    ) -> Path:
-        """
-        Extract fixed-size slotted scenes into a standalone ``.zarr`` store.
-
-        For every sample whose reference time falls within
-        ``[start_time, end_time]`` (both optional), one scene is written per
-        matching input observation: if a sample has several matching
-        geostationary and/or microwave sensors, every combination is written as
-        its own scene. Each scene holds the slotted ``geo`` and ``mw`` inputs and
-        the ``surface_precip`` target at a fixed size, so the resulting store is a
-        self-contained training set that no longer needs the source stores or the
-        metadata indices. Observations are normalized according to ``normalize``
-        and the tile center is randomly jittered by ``position_jitter`` (the
-        stored ``coordinates`` are the jittered center).
-
-        Args:
-            output_path: Path of the output ``.zarr`` store.
-            sampling_rate: Fraction in ``(0, 1]`` of the enumerated scenes to
-                extract, each kept independently at random (default 1.0 = all).
-            start_time: Optional lower bound on the sample's reference time
-                (anything ``numpy.datetime64`` accepts).
-            end_time: Optional upper bound on the sample's reference time.
-
-        Returns:
-            The output path.
-        """
-        scenes, sample_times = self._enumerate_scenes(start_time, end_time)
-        scenes = self._subsample(scenes, sampling_rate)
-        return self._write_scenes(output_path, scenes, sample_times)
-
-    def extract_temporal_samples(
-        self,
-        output_path: Union[str, Path],
-        n_steps: int,
-        step: np.timedelta64 = np.timedelta64(20, "m"),
-        tolerance: Optional[np.timedelta64] = None,
-        sampling_rate: float = 1.0,
-        require_microwave: bool = True,
-        start_time: Optional[Union[str, np.datetime64]] = None,
-        end_time: Optional[Union[str, np.datetime64]] = None,
-    ) -> Path:
-        """
-        Extract scenes with a temporal sequence of inputs.
-
-        Each scene is built on a regular time grid of ``n_steps + 1`` slots,
-        ``step`` apart (the geostationary cadence, 20 minutes by default), ending
-        at the matched geostationary observation time. One scene is written per
-        geostationary sensor available at a sample.
-
-        For every slot:
-
-        * ``geo`` is the chosen geostationary sensor's store closest to the slot
-          time (within ``tolerance``);
-        * ``mw`` is the closest microwave observation *from any sensor* that
-          covers the location at the slot time (within ``tolerance``) -- so the
-          microwave slots are filled across the whole constellation rather than
-          from a single (polar-orbiting) sensor.
-
-        Frames are stacked along axis 1, oldest first with the matched frame last;
-        slots with no observation are left as ``NaN``. ``geo`` has shape
-        ``(n_scenes, N_SLOTS, n_steps + 1, H, W)`` and ``mw``
-        ``(n_scenes, N_MW_SLOTS, n_steps + 1, h, w)``; ``mw_sensor`` is
-        ``(n_scenes, n_steps + 1)`` (the sensor used in each slot).
-
-        Args:
-            output_path: Path of the output ``.zarr`` store.
-            n_steps: Number of previous time steps (the grid has ``n_steps + 1``
-                slots).
-            step: Time between slots (``numpy.timedelta64``; default 20 minutes).
-            tolerance: Maximum offset between an observation and a slot time for it
-                to fill the slot (default ``step / 2``).
-            sampling_rate: Fraction in ``(0, 1]`` of the enumerated scenes to
-                extract, each kept independently at random (default 1.0 = all).
-            require_microwave: If ``True`` (the default), only keep scenes that
-                have a microwave observation in at least one slot.
-            start_time: Optional lower bound on the sample's reference time.
-            end_time: Optional upper bound on the sample's reference time.
-
-        Returns:
-            The output path.
-        """
-        from numcodecs.zarr3 import Blosc
-
-        output_path = Path(output_path)
-        n_steps = int(n_steps)
-        frames = n_steps + 1
-        step = np.timedelta64(step)
-        tolerance = np.timedelta64(step / 2 if tolerance is None else tolerance)
-
-        si = self.samples
-        obs_size = self.tile_size * RESOLUTION_RATIO
-        sensor_column = {str(s): i for i, s in enumerate(si.sensors)}
-
-        # Filter by reference time and enumerate one scene per available geo sensor.
-        # ``ref_time`` is the reference cell's actual (per-cell) scan time.
-        sample_times = si.ref_time
-        keep = np.ones(len(si), dtype=bool)
-        if start_time is not None:
-            keep &= sample_times >= np.datetime64(start_time)
-        if end_time is not None:
-            keep &= sample_times <= np.datetime64(end_time)
-        scenes = [
-            (int(index), int(col))
-            for index in np.where(keep)[0]
-            for col in si.geo_cols
-            if si.sensor_file[index, col] >= 0
-        ]
-        scenes = self._subsample(scenes, sampling_rate)
-
-        # Acquisition time of every geo store (geostationary obs are instantaneous,
-        # so the filename timestamp is the frame time).
-        geo_times = {
-            str(si.sensors[col]): np.array(
-                [self._filename_time(fn) for fn in si.filenames[str(si.sensors[col])]],
-                dtype="datetime64[ns]",
-            )
-            for col in si.geo_cols
-        }
-        # Per-cell microwave observations from any sensor, to fill the mw slots.
-        cells = {
-            (int(si.coords[idx, 0]) // OBS_CELL, int(si.coords[idx, 1]) // OBS_CELL)
-            for idx, _ in scenes
-        }
-        mw_by_cell = self._mw_observations_by_cell(cells, sensor_column)
-
-        # For each scene compute its time grid (anchored at the matched geo
-        # observation) and the microwave observation assigned to each slot (the
-        # nearest from any sensor within ``tolerance``). Scenes with no microwave
-        # observation in any slot are dropped when ``require_microwave`` is set.
-        records = []  # (index, geo_col, slot_times, mw_assignment)
-        for index, geo_col in scenes:
-            geo_sensor = str(si.sensors[geo_col])
-            anchor = geo_times[geo_sensor][int(si.sensor_file[index, geo_col])]
-            slot_times = [anchor - (n_steps - s) * step for s in range(frames)]
-            cell = (
-                int(si.coords[index, 0]) // OBS_CELL,
-                int(si.coords[index, 1]) // OBS_CELL,
-            )
-            candidates = mw_by_cell.get(cell, [])
-            mw_assignment = []
-            for slot in slot_times:
-                best_column, best_filename, best_offset = -1, None, tolerance
-                for scan_time, column, filename in candidates:
-                    offset = abs(scan_time - slot)
-                    if offset <= best_offset:
-                        best_column, best_filename, best_offset = (
-                            column, filename, offset
-                        )
-                mw_assignment.append((best_column, best_filename))
-            if require_microwave and not any(
-                filename is not None for _, filename in mw_assignment
-            ):
-                continue
-            records.append((index, geo_col, slot_times, mw_assignment))
-        n_scenes = len(records)
-
-        LOGGER.info(
-            "Extracting %d temporal scenes (%d steps) to '%s'.",
-            n_scenes, n_steps, output_path,
-        )
-        compressor = Blosc(cname="zstd", clevel=4)
-        store = zarr.open_group(str(output_path), mode="w")
-        store.attrs["sensors"] = [str(s) for s in si.sensors]
-        store.attrs["groups"] = [str(g) for g in si.groups]
-        store.attrs["tile_size"] = self.tile_size
-        store.attrs["resolution_ratio"] = RESOLUTION_RATIO
-        store.attrs["normalized"] = self.normalize
-        store.attrs["time_units"] = "nanoseconds since 1970-01-01"
-        store.attrs["n_steps"] = n_steps
-        store.attrs["step_minutes"] = float(step / np.timedelta64(1, "m"))
-
-        store.create_array(
-            "geo", shape=(n_scenes, N_SLOTS, frames, obs_size, obs_size),
-            chunks=(1, N_SLOTS, frames, obs_size, obs_size), dtype=np.float32,
-            fill_value=np.nan, compressors=compressor,
-            dimension_names=("scene", "geo_channel", "step", "geo_y", "geo_x"),
-        )
-        store.create_array(
-            "mw", shape=(n_scenes, N_MW_SLOTS, frames, self.tile_size, self.tile_size),
-            chunks=(1, N_MW_SLOTS, frames, self.tile_size, self.tile_size),
-            dtype=np.float32, fill_value=np.nan, compressors=compressor,
-            dimension_names=("scene", "mw_channel", "step", "y", "x"),
-        )
-        store.create_array(
-            "surface_precip", shape=(n_scenes, self.tile_size, self.tile_size),
-            chunks=(1, self.tile_size, self.tile_size), dtype=np.float32,
-            fill_value=np.nan, compressors=compressor,
-            dimension_names=("scene", "y", "x"),
-        )
-        store.create_array(
-            "coordinates", shape=(n_scenes, 2), dtype=np.int32,
-            dimension_names=("scene", "row_col"),
-        )
-        store.create_array(
-            "time", shape=(n_scenes,), dtype=np.int64, dimension_names=("scene",),
-        )
-        store.create_array(
-            "step_time", shape=(n_scenes, frames), dtype=np.int64,
-            dimension_names=("scene", "step"),
-        )
-        store.create_array(
-            "geo_sensor", shape=(n_scenes,), dtype=np.int16, fill_value=-1,
-            dimension_names=("scene",),
-        )
-        store.create_array(
-            "mw_sensor", shape=(n_scenes, frames), dtype=np.int16, fill_value=-1,
-            dimension_names=("scene", "step"),
-        )
-
-        for i, (index, geo_col, slot_times, mw_assignment) in enumerate(
-            tqdm(records, desc="Extracting scenes", unit="scene")
-        ):
-            row_c, col_c, obs_r0, obs_c0, ref_r0, ref_c0 = self._scene_windows(
-                si, index
-            )
-            store["surface_precip"][i] = self._load_reference(
-                self._store_path(
-                    self.reference_name, si.ref_filenames[si.ref_file[index]]
-                ),
-                ref_r0, ref_c0, self.tile_size,
-            )
-            store["coordinates"][i] = (row_c, col_c)
-            store["time"][i] = sample_times[index].astype("int64")
-            store["geo_sensor"][i] = geo_col
-            store["step_time"][i] = np.array(
-                [t.astype("int64") for t in slot_times], dtype=np.int64
-            )
-
-            # geo: nearest store of the chosen sensor to each slot time.
-            geo_sensor = str(si.sensors[geo_col])
-            gt = geo_times[geo_sensor]
-            geo_scene = np.full(
-                (N_SLOTS, frames, obs_size, obs_size), np.nan, dtype=np.float32
-            )
-            for s, slot in enumerate(slot_times):
-                j = int(np.argmin(np.abs(gt - slot)))
-                if np.abs(gt[j] - slot) <= tolerance:
-                    array = self._load_obs(
-                        self._store_path(geo_sensor, si.filenames[geo_sensor][j]),
-                        obs_r0, obs_c0, obs_size,
-                    )
-                    if self.normalize:
-                        array = self._normalize(array, geo_sensor)
-                    geo_scene[:, s] = slot_observations(array, geo_sensor)
-            store["geo"][i] = geo_scene
-
-            # mw: the pre-assigned microwave observation (any sensor) per slot.
-            mw_scene = np.full(
-                (N_MW_SLOTS, frames, self.tile_size, self.tile_size),
-                np.nan, dtype=np.float32,
-            )
-            mw_sensor = np.full(frames, -1, dtype=np.int16)
-            for s, (column, filename) in enumerate(mw_assignment):
-                if filename is not None:
-                    sensor = str(si.sensors[column])
-                    array = self._load_mw_obs(
-                        self._store_path(sensor, filename),
-                        ref_r0, ref_c0, self.tile_size,
-                    )
-                    if self.normalize:
-                        array = self._normalize(array, sensor)
-                    mw_scene[:, s] = slot_observations(array, sensor)
-                    mw_sensor[s] = column
-            store["mw"][i] = mw_scene
-            store["mw_sensor"][i] = mw_sensor
-
-        LOGGER.info("Wrote %d temporal scenes to '%s'.", n_scenes, output_path)
-        return output_path
-
-    def extract_super_cell_samples(
-        self,
-        output_path: Union[str, Path],
-        n_steps: int = 0,
-        scene_size: int = 5,
-        step: np.timedelta64 = np.timedelta64(20, "m"),
-        subsample: int = 16,
-        rng: Optional[Union[int, "np.random.Generator"]] = None,
-        require_microwave: bool = True,
-        start_time: Optional[Union[str, "np.datetime64"]] = None,
-        end_time: Optional[Union[str, "np.datetime64"]] = None,
-        workers: int = 1,
-        position_jitter: int = REF_CELL,
-    ) -> Path:
-        """
-        Extract super-cell training samples anchored on per-cell reference times.
-
-        Each sample is centred on an availability cell from
-        :meth:`iter_reference_super_cells`.  Geostationary and microwave
-        observations are matched independently for every reference cell via
-        :meth:`find_slot_observations` using the cell's actual scan time as the
-        temporal anchor, avoiding per-granule approximations.
-
-        The scene covers ``scene_size × scene_size`` availability cells,
-        i.e. ``scene_size * REF_CELL`` reference pixels and
-        ``scene_size * OBS_CELL`` geo pixels per side.
-        Temporal depth is ``n_steps + 1`` slots separated by ``step``;
-        slot 0 is coincident with the reference scan time and higher slot
-        indices reach further back in time.  Frames are stored oldest-first.
-        """
-        from numcodecs.zarr3 import Blosc
-
-        output_path = Path(output_path)
-        rng = np.random.default_rng(rng)
-        frames = n_steps + 1
-        step = np.timedelta64(step)
-        ref_size = scene_size * REF_CELL
-        obs_size = scene_size * OBS_CELL
-
-        geo_satellites = list(self.geo_meta.keys())
-        mw_satellites = list(self.microwave_meta.keys())
-        geo_sensor_idx: Dict[str, int] = {s: i for i, s in enumerate(geo_satellites)}
-        mw_sensor_idx: Dict[str, int] = {s: i for i, s in enumerate(mw_satellites)}
-
-        ref_meta = self.reference_meta
-        ref_times = ref_meta["time"].values         # (n_ref, 90, 180)
-        ref_filenames = ref_meta["filename"].values
-
-        # ---- Pass 1: resolve observations for every valid reference cell ----
-        # Each reference cell may match multiple geo satellites; one scene is
-        # created per satellite so that overlapping coverage is fully utilised.
-        # scene tuple: (cell, scan_time, ref_path, geo_sat, geo_files, mw_files)
-        # geo_files[s] / mw_files[s]: Optional[Path], oldest frame first.
-
-        all_cells = list(self.iter_reference_super_cells(
-            subsample=subsample, rng=rng,
-            start_time=start_time, end_time=end_time,
-        ))
-        # Pre-spawn one child RNG per cell so workers are independent.
-        child_rngs = rng.spawn(len(all_cells))
-        rng = np.random.default_rng()
-
-        scenes: List[Tuple] = []
-        mp_context = multiprocessing.get_context("fork")
-        for cell_scan_time, child_rng in zip(all_cells, child_rngs):
-            scenes.extend(
-                _match_cell(
-                    self, cell_scan_time, rng,
-                    ref_times, ref_filenames,
-                    n_steps, frames, step, scene_size, require_microwave,
-                )
-            )
-
-        n_scenes = len(scenes)
-        LOGGER.info(
-            "Extracting %d super-cell scenes (%d step(s)) to '%s'.",
-            n_scenes, n_steps, output_path,
-        )
-        if n_scenes == 0:
-            LOGGER.warning("No scenes to extract; nothing written.")
-            return output_path
-
-        # ---- Pass 2: allocate zarr store ----
-        compressor = Blosc(cname="zstd", clevel=4)
-        store = zarr.open_group(str(output_path), mode="w")
-        store.attrs.update({
-            "geo_satellites": geo_satellites,
-            "mw_satellites": mw_satellites,
-            "scene_size": scene_size,
-            "n_steps": n_steps,
-            "step_minutes": float(step / np.timedelta64(1, "m")),
-            "ref_size": ref_size,
-            "obs_size": obs_size,
-            "resolution_ratio": RESOLUTION_RATIO,
-            "normalized": self.normalize,
-            "time_units": "nanoseconds since 1970-01-01",
-        })
-        store.create_array(
-            "geo",
-            shape=(n_scenes, N_SLOTS, frames, obs_size, obs_size),
-            chunks=(1, N_SLOTS, frames, obs_size, obs_size),
-            dtype=np.float32, fill_value=np.nan, compressors=compressor,
-            dimension_names=("scene", "geo_channel", "step", "geo_y", "geo_x"),
-        )
-        store.create_array(
-            "mw",
-            shape=(n_scenes, N_MW_SLOTS, frames, ref_size, ref_size),
-            chunks=(1, N_MW_SLOTS, frames, ref_size, ref_size),
-            dtype=np.float32, fill_value=np.nan, compressors=compressor,
-            dimension_names=("scene", "mw_channel", "step", "y", "x"),
-        )
-        store.create_array(
-            "surface_precip",
-            shape=(n_scenes, ref_size, ref_size),
-            chunks=(1, ref_size, ref_size),
-            dtype=np.float32, fill_value=np.nan, compressors=compressor,
-            dimension_names=("scene", "y", "x"),
-        )
-        store.create_array(
-            "coordinates", shape=(n_scenes, 2), dtype=np.int32,
-            dimension_names=("scene", "row_col"),
-        )
-        store.create_array(
-            "time", shape=(n_scenes,), dtype=np.int64,
-            dimension_names=("scene",),
-        )
-        store.create_array(
-            "step_time", shape=(n_scenes, frames), dtype=np.int64,
-            dimension_names=("scene", "step"),
-        )
-        store.create_array(
-            "geo_sensor", shape=(n_scenes, frames), dtype=np.int16, fill_value=-1,
-            dimension_names=("scene", "step"),
-        )
-        store.create_array(
-            "mw_sensor", shape=(n_scenes, frames), dtype=np.int16, fill_value=-1,
-            dimension_names=("scene", "step"),
-        )
-
-        # ---- Pass 3: load and write each scene ----
-        for i, ((row, col), scan_time, ref_path, geo_sat, geo_files, mw_files) in enumerate(
-            tqdm(scenes, desc="Extracting scenes", unit="scene")
-        ):
-            dr = int(rng.integers(-position_jitter, position_jitter + 1)) if position_jitter > 0 else 0
-            dc = int(rng.integers(-position_jitter, position_jitter + 1)) if position_jitter > 0 else 0
-            r0_ref = min(
-                max((row - scene_size // 2) * REF_CELL + dr, 0),
-                N_CELLS_LAT * REF_CELL - ref_size,
-            )
-            c0_ref = min(
-                max((col - scene_size // 2) * REF_CELL + dc, 0),
-                N_CELLS_LON * REF_CELL - ref_size,
-            )
-            r0_obs = r0_ref * RESOLUTION_RATIO
-            c0_obs = c0_ref * RESOLUTION_RATIO
-
-            store["surface_precip"][i] = self._load_reference(
-                ref_path, r0_ref, c0_ref, ref_size
-            )
-            store["coordinates"][i] = (row, col)
-            store["time"][i] = np.datetime64(scan_time, "ns").astype("int64")
-            store["step_time"][i] = np.array(
-                [
-                    (np.datetime64(scan_time, "ns") - (n_steps - s) * step).astype("int64")
-                    for s in range(frames)
-                ],
-                dtype=np.int64,
-            )
-
-            geo_scene = np.full(
-                (N_SLOTS, frames, obs_size, obs_size), np.nan, dtype=np.float32
-            )
-            mw_scene = np.full(
-                (N_MW_SLOTS, frames, ref_size, ref_size), np.nan, dtype=np.float32
-            )
-            geo_sensor_arr = np.full(frames, -1, dtype=np.int16)
-            mw_sensor_arr = np.full(frames, -1, dtype=np.int16)
-
-            for s, geo_path in enumerate(geo_files):
-                if geo_path is not None:
-                    array = self._load_obs(geo_path, r0_obs, c0_obs, obs_size)
-                    if self.normalize:
-                        array = self._normalize(array, geo_sat)
-                    geo_scene[:, s] = slot_observations(array, geo_sat)
-                    geo_sensor_arr[s] = geo_sensor_idx.get(geo_sat, -1)
-
-            for s, mw_path in enumerate(mw_files):
-                if mw_path is not None:
-                    sat_name = mw_path.parent.name
-                    array = self._load_mw_obs(mw_path, r0_ref, c0_ref, ref_size)
-                    if self.normalize:
-                        array = self._normalize(array, sat_name)
-                    mw_scene[:, s] = slot_observations(array, sat_name)
-                    mw_sensor_arr[s] = mw_sensor_idx.get(sat_name, -1)
-
-            store["geo"][i] = geo_scene
-            store["mw"][i] = mw_scene
-            store["geo_sensor"][i] = geo_sensor_arr
-            store["mw_sensor"][i] = mw_sensor_arr
-
-        LOGGER.info("Wrote %d super-cell scenes to '%s'.", n_scenes, output_path)
-        return output_path
 
     # ------------------------------------------------------------------
     # Inference
@@ -2911,8 +1669,8 @@ class ArgosData(Dataset):
         """
         n_steps = len(slot_times)
         obs_r0, obs_c0 = tr0 * RESOLUTION_RATIO, tc0 * RESOLUTION_RATIO
-        cr0, cr1 = tr0 // REF_CELL, (tr0 + tile - 1) // REF_CELL + 1
-        cc0, cc1 = tc0 // REF_CELL, (tc0 + tile - 1) // REF_CELL + 1
+        cr0, cr1 = tr0 // MW_CELL, (tr0 + tile - 1) // MW_CELL + 1
+        cc0, cc1 = tc0 // MW_CELL, (tc0 + tile - 1) // MW_CELL + 1
 
         geo_scene = np.full((N_SLOTS, n_steps, obs_size, obs_size), np.nan, np.float32)
         mw_scene = np.full((N_MW_SLOTS, n_steps, tile, tile), np.nan, np.float32)
@@ -3176,6 +1934,7 @@ class ArgosData(Dataset):
         fig.tight_layout()
         return fig
 
+
 class ArgosSimpleDataset(Dataset):
     """
     A stripped down Argos training dataset.
@@ -3183,7 +1942,7 @@ class ArgosSimpleDataset(Dataset):
 
     def __init__(
         self,
-        path: Union[str, Path],
+        paths: Union[str, Path, List[str], List[Path]],
         validation: bool = False,
         sampling_rate: float = 1.0,
         channel_dropout: float = 0.1,
@@ -3191,22 +1950,36 @@ class ArgosSimpleDataset(Dataset):
     ):
         """
         Args:
-            path: Path of a ``.zarr`` store written by ``extract_samples``, or a
-                directory containing multiple such stores (all ``.zarr`` entries
-                found by glob are loaded and concatenated).
+            paths: A single path or a list of paths poiting to .zarr files containing
+                extract training data.
             validation: If ``True``, disable random offset randomisation so
                 the same deterministic subset is used every time.  Has no effect
                 when ``fraction == 1.0``.
         """
         super().__init__()
-        self.path = Path(path)
+        if not isinstance(paths, (list, tuple)):
+            paths = [Path(paths)]
+        else:
+            paths = [Path(pth) for pth in paths]
+        self.paths = paths
+
         self.sampling_rate = sampling_rate
-        self.store = zarr.open(self.path, mode="r")
+
+        stores = [zarr.open(path, mode="r") for path in self.paths]
+        sample_bins = [0]
+        for store in stores:
+            sample_bins.append(sample_bins[-1] + store["obs_geo"].shape[0])
+        self.sample_bins = np.array(sample_bins)
+
         self.validation = validation
         self.rng = np.random.default_rng()
         self.channel_dropout = channel_dropout
         self.sensor_dropout = sensor_dropout
 
+
+    @cached_property
+    def stores(self):
+        return [xr.open_zarr(path, chunks=None) for path in self.paths]
 
     def worker_init_fn(self, worker_id: int) -> None:
         """
@@ -3225,9 +1998,15 @@ class ArgosSimpleDataset(Dataset):
         self.rng = np.random.default_rng(torch.initial_seed() % (2**32))
 
     def __len__(self) -> int:
-        return trunc(self.sampling_rate * self.store["obs_geo"].shape[0])
+        return trunc(self.sampling_rate * self.sample_bins[-1])
 
     def __getitem__(self, index: int) -> Tuple[Dict[str, object], torch.Tensor]:
+
+        if len(self) <= index:
+            raise IndexError(
+                "Sample index %s is out of bounds.",
+                index
+            )
 
         lower = trunc(index / self.sampling_rate)
         upper = trunc((index + 1) / self.sampling_rate)
@@ -3236,12 +2015,16 @@ class ArgosSimpleDataset(Dataset):
         else:
             index = lower
 
-        obs_geo = torch.tensor(np.array(self.store["obs_geo"][index]).astype(np.float32))
-        if "obs_mw" in list(self.store):
-            obs_mw = torch.tensor(np.array(self.store["obs_mw"][index]).astype(np.float32))
+        store_ind = np.digitize(index, self.sample_bins) - 1
+        store = self.stores[store_ind]
+        index = index - self.sample_bins[store_ind]
+
+        obs_geo = torch.tensor(np.array(store["obs_geo"][index]).astype(np.float32))
+        if "obs_mw" in list(store):
+            obs_mw = torch.tensor(np.array(store["obs_mw"][index]).astype(np.float32))
         else:
-            obs_mw = torch.zeros((15,) + obs_geo[0, ::2, ::2].shape)
-        surface_precip = torch.tensor(np.array(self.store["surface_precip"][index]).astype(np.float32))
+            obs_mw = torch.zeros((N_MW_SLOTS,) + obs_geo[0, ::2, ::2].shape)
+        surface_precip = torch.tensor(np.array(store["surface_precip"][index]).astype(np.float32))
 
         if not self.validation:
             n_chans_geo = obs_geo.shape[0]
@@ -3294,6 +2077,9 @@ class ArgosSimpleDataset(Dataset):
             new_ind = self.rng.integers(len(self))
             return self[new_ind]
 
+        obs_geo[obs_geo < 0] = torch.nan
+        obs_mw[obs_mw < 0] = torch.nan
+
         inputs = {
             "geo": obs_geo,
             "mw": obs_mw
@@ -3308,10 +2094,9 @@ class ArgosMultiDataset(Dataset):
 
     def __init__(
         self,
-        path: Union[str, Path],
+        paths: Union[str, Path],
         validation: bool = False,
-        sampling_rate: float = 1.0,
-        channel_dropout: float = 0.1,
+        sampling_rate: float = 1.0, channel_dropout: float = 0.1,
         sensor_dropout: float = 0.2,
     ):
         """
@@ -3324,13 +2109,32 @@ class ArgosMultiDataset(Dataset):
                 when ``fraction == 1.0``.
         """
         super().__init__()
-        self.path = Path(path)
+        if not isinstance(paths, (list, tuple)):
+            paths = [Path(paths)]
+        else:
+            paths = [Path(pth) for pth in paths]
+        self.paths = paths
+
         self.sampling_rate = sampling_rate
-        self.store = zarr.open(self.path, mode="r")
+        sample_bins = [0]
+        for path in self.paths:
+            store = zarr.open(path, mode="r")
+            sample_bins.append(sample_bins[-1] + store["obs_geo"].shape[0])
+        self.sample_bins = np.array(sample_bins)
+
+        self.sampling_rate = sampling_rate
         self.validation = validation
         self.rng = np.random.default_rng()
         self.channel_dropout = channel_dropout
         self.sensor_dropout = sensor_dropout
+
+    @cached_property
+    def stores(self):
+        return [zarr.open(path) for path in self.paths]
+
+    @cache
+    def open_store(self, store_index: int):
+        return xr.open_dataset(self.paths[store_index], chunks=None)
 
 
     def worker_init_fn(self, worker_id: int) -> None:
@@ -3350,9 +2154,15 @@ class ArgosMultiDataset(Dataset):
         self.rng = np.random.default_rng(torch.initial_seed() % (2**32))
 
     def __len__(self) -> int:
-        return trunc(self.sampling_rate * self.store["obs_geo"].shape[0])
+        return trunc(self.sampling_rate * self.sample_bins[-1])
 
     def __getitem__(self, index: int) -> Tuple[Dict[str, object], torch.Tensor]:
+
+        if len(self) <= index:
+            raise IndexError(
+                "Sample index %s is out of bounds.",
+                index
+            )
 
         lower = trunc(index / self.sampling_rate)
         upper = trunc((index + 1) / self.sampling_rate)
@@ -3361,43 +2171,80 @@ class ArgosMultiDataset(Dataset):
         else:
             index = lower
 
-        obs_geo = torch.tensor(np.array(self.store["obs_geo"][index]).astype(np.float32))
-        if "obs_mw" in list(self.store):
-            obs_mw = torch.tensor(np.array(self.store["obs_mw"][index]).astype(np.float32))
-        else:
-            obs_mw = torch.zeros((15,) + obs_geo[0, ::2, ::2].shape)
-        surface_precip = torch.tensor(np.array(self.store["surface_precip"][index]).astype(np.float32))
+        store_ind = np.digitize(index, self.sample_bins) - 1
+        #store = self.open_store(store_ind)
+        store = self.stores[store_ind]# zarr.open(self.paths[store_ind])
+        #with xr.open_zarr(self.paths[store_ind], chunks=None, create_default_indexes=False) as store:
+        index = index - self.sample_bins[store_ind]
+        #print("Loading sample")
+        #sample = store[{"samples": index}].compute()
+        #print("Loaded")
+
+        #obs_geo = torch.tensor(np.array(sample["obs_geo"]).astype(np.float32))
+        obs_geo = torch.tensor(np.array(store["obs_geo"][index]))
+        fval = store["obs_geo"].attrs["_FillValue"]
+        sfac = store["obs_geo"].attrs["scale_factor"]
+        mask = obs_geo == fval
+        obs_geo = obs_geo.to(dtype=torch.float32)
+        obs_geo[mask] = torch.nan
+        obs_geo = sfac * obs_geo
+        #if "obs_mw" in list(sample):
+            #obs_mw = torch.tensor(np.array(sample["obs_mw"]).astype(np.float32))
+        obs_mw = torch.tensor(np.array(store["obs_mw"][index]).astype(np.float32))
+        fval = store["obs_mw"].attrs["_FillValue"]
+        sfac = store["obs_mw"].attrs["scale_factor"]
+        mask = obs_mw == fval
+        obs_mw = obs_mw.to(dtype=torch.float32)
+        obs_mw[mask] = torch.nan
+        obs_mw = sfac * obs_mw
+        #else:
+        #    obs_mw = torch.zeros((N_MW_SLOTS,) + obs_geo[:, ::2, ::2].shape)
+
+        #surface_precip = torch.tensor(np.array(sample["surface_precip"]).astype(np.float32))
+        surface_precip = torch.tensor(np.array(store["surface_precip"][index]).astype(np.float32))
+        fval = store["surface_precip"].attrs["_FillValue"]
+        sfac = store["surface_precip"].attrs["scale_factor"]
+        mask = surface_precip == fval
+        surface_precip = surface_precip.to(dtype=torch.float32)
+        surface_precip[surface_precip == fval] = torch.nan
+        surface_precip = sfac * surface_precip
+
+        n_times = obs_mw.shape[1]
 
         if not self.validation:
             n_chans_geo = obs_geo.shape[0]
-            geo_drop = torch.tensor(self.rng.random(n_chans_geo) < self.channel_dropout)
+            geo_drop = torch.tensor(self.rng.random((n_chans_geo, n_times)) < self.channel_dropout)
             obs_geo[geo_drop] = torch.nan
 
             n_chans_mw = obs_mw.shape[0]
-            mw_drop = torch.tensor(self.rng.random(n_chans_mw) < self.channel_dropout)
+            mw_drop = torch.tensor(self.rng.random((n_chans_mw, n_times)) < self.channel_dropout)
             obs_mw[mw_drop] = torch.nan
 
+            # Drop Microwave in first slot most of the time
             drop_sensor = self.rng.random() < self.sensor_dropout
             if drop_sensor:
                 if self.rng.random() < 0.5:
                     obs_geo[:] = torch.nan
                 else:
                     obs_mw[:] = torch.nan
+            else:
+                if self.rng.random() < 0.9:
+                    obs_mw[:, 0] = torch.nan
 
-        if not self.validation:
-            angle = self.rng.uniform(-90, 90)
-            scale = self.rng.uniform(0.9, 1.1)
-            transform = lambda tensor: tv_functional.affine(
-                tensor[None],
-                angle=angle,
-                translate=[0, 0],
-                scale=scale,
-                shear=[0, 0],
-                fill=torch.nan,
-            )[0]
-            obs_geo = transform(obs_geo)
-            obs_mw = transform(obs_mw)
-            surface_precip = transform(surface_precip)
+        #if not self.validation:
+        #    angle = self.rng.uniform(-90, 90)
+        #    scale = self.rng.uniform(0.9, 1.1)
+        #    transform = lambda tensor: tv_functional.affine(
+        #        tensor[None],
+        #        angle=angle,
+        #        translate=[0, 0],
+        #        scale=scale,
+        #        shear=[0, 0],
+        #        fill=torch.nan,
+        #    )[0]
+        #    obs_geo = transform(obs_geo)
+        #    obs_mw = transform(obs_mw)
+        #    surface_precip = transform(surface_precip)
 
         valid_ref = torch.isfinite(surface_precip)
         valid_mw = torch.any(torch.any(torch.isfinite(obs_mw), 0), 0)
@@ -3423,7 +2270,7 @@ class ArgosMultiDataset(Dataset):
             "geo": obs_geo,
             "mw": obs_mw
         }
-        return inputs, surface_precip
+        return inputs, {"surface_precip": surface_precip}
 
 class ArgosDataset(Dataset):
     """
