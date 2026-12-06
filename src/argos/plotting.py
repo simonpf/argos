@@ -10,13 +10,23 @@ cartopy map with coastlines; :func:`plot_frame` renders a single frame at a
 specific time. The datasets need not share the same time steps: every dataset is
 interpolated in time onto the requested time(s), so they advance together.
 """
+from pathlib import Path
 from typing import List, Optional, Sequence, Union
 
+import matplotlib.pyplot as plt
 import numpy as np
 import xarray as xr
 from pyresample import geometry
 
+
 __all__ = ["animate_results", "plot_frame"]
+
+
+def set_style():
+    """
+    Set the Argos matplotlib style.
+    """
+    plt.style.use(Path(__file__).parent / "files" / "argos.mplstyle")
 
 
 def _dataset_times(ds: xr.Dataset) -> Optional[np.ndarray]:
