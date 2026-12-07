@@ -1,0 +1,82 @@
+platform = "GPM"
+sensor   = "GMI"
+type     = "mw"
+priority = 1
+
+[[channels]]
+frequency    = 10.65
+offset       = 0.0
+polarization = "V"
+slot         = 0
+
+[[channels]]
+frequency    = 10.65
+offset       = 0.0
+polarization = "H"
+slot         = 1
+
+[[channels]]
+frequency    = 18.7
+offset       = 0.0
+polarization = "V"
+slot         = 2
+
+[[channels]]
+frequency    = 18.7
+offset       = 0.0
+polarization = "H"
+slot         = 3
+
+[[channels]]
+frequency    = 23.8
+offset       = 0.0
+polarization = "V"
+slot         = 4
+
+[[channels]]
+frequency    = 36.5
+offset       = 0.0
+polarization = "V"
+slot         = 6
+
+[[channels]]
+frequency    = 36.5
+offset       = 0.0
+polarization = "H"
+slot         = 7
+
+[[channels]]
+frequency    = 89.0
+offset       = 0.0
+polarization = "V"
+slot         = 8
+
+[[channels]]
+frequency    = 89.0
+offset       = 0.0
+polarization = "H"
+slot         = 9
+
+[[channels]]
+frequency    = 166.5
+offset       = 0.0
+polarization = "H"
+slot         = 10
+
+[[channels]]
+frequency    = 166.5
+offset       = 0.0
+polarization = "H"
+slot         = 11
+
+[[channels]]
+frequency    = 183.31
+offset       = 3.0
+polarization = "H"
+slot         = 14
+
+[[channels]]
+frequency    = 183.31
+offset       = 7.0
+polarization = "H"
+slot         = 16
