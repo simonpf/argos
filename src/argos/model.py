@@ -21,6 +21,7 @@ an otherwise present input should be encoded as ``NaN`` and are treated as zeros
 """
 from typing import Dict, List, Optional, Sequence, Union
 
+from pytorch_retrieve.modules.input import StandardizationLayer
 from pytorch_retrieve.tensors.quantile_tensor import QuantileTensor
 import torch
 from torch import nn
@@ -254,7 +255,7 @@ class ResNeXtUNet(nn.Module):
     def __init__(
         self,
         geo_channels: int = N_SLOTS,
-        mw_channels: int = N_MW_SLOTS,
+        mw_channels: int = 17,#N_MW_SLOTS,
         base_channels: int = 48,
         depth: int = 4,
         cardinality: int = 8,
@@ -289,6 +290,7 @@ class ResNeXtUNet(nn.Module):
 
         # Input stems. The geo stem downsamples to the microwave resolution.
         self.geo_stem = nn.Sequential(
+            StandardizationLayer("geo", 16),
             nn.Conv2d(
                 geo_channels, channels, 3,
                 stride=geo_downsample, padding=1, bias=False,
@@ -298,6 +300,7 @@ class ResNeXtUNet(nn.Module):
             ResNeXtBlock(channels, channels, cardinality),
         )
         self.mw_stem = nn.Sequential(
+            StandardizationLayer("mw", 17),
             nn.Conv2d(mw_channels, channels, 3, padding=1, bias=False),
             nn.BatchNorm2d(channels),
             nn.ReLU(inplace=True),
@@ -365,7 +368,15 @@ class ResNeXtUNet(nn.Module):
             channels //= 2
 
         self.quantiles = torch.tensor(quantiles)
-        self.head = nn.Conv2d(channels, out_channels, 1)
+        self.head = nn.Sequential(
+            nn.Conv2d(channels, channels, 1),
+            nn.BatchNorm2d(channels),
+            nn.GELU(in_place=True),
+            nn.Conv2d(channels, channels, 1),
+            nn.BatchNorm2d(channels),
+            nn.GELU(in_place=True),
+            nn.Conv2d(channels, out_channels, 1),
+        )
 
     @staticmethod
     def _make_stage(
@@ -505,7 +516,7 @@ class SqueezeExcite(nn.Module):
         super().__init__()
         self.reduce = nn.Conv2d(channels, squeeze_channels, 1)
         self.expand = nn.Conv2d(squeeze_channels, channels, 1)
-        self.act = nn.SiLU(inplace=True)
+        self.act = nn.GELU()
         self.gate = nn.Sigmoid()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -542,7 +553,7 @@ class MBConv(nn.Module):
             layers += [
                 nn.Conv2d(in_channels, hidden, 1, bias=False),
                 nn.BatchNorm2d(hidden),
-                nn.SiLU(inplace=True),
+                nn.GELU(),
             ]
         layers += [
             nn.Conv2d(
@@ -550,12 +561,12 @@ class MBConv(nn.Module):
                 stride=stride, padding=1, groups=hidden, bias=False,
             ),
             nn.BatchNorm2d(hidden),
-            nn.SiLU(inplace=True),
+            nn.GELU(),
         ]
-        if se_ratio > 0:
-            layers.append(
-                SqueezeExcite(hidden, max(1, int(in_channels * se_ratio)))
-            )
+        #if se_ratio > 0:
+        #    layers.append(
+        #        SqueezeExcite(hidden, max(1, int(in_channels * se_ratio)))
+        #    )
         layers += [
             nn.Conv2d(hidden, out_channels, 1, bias=False),
             nn.BatchNorm2d(out_channels),
@@ -610,7 +621,7 @@ class FusedMBConv(nn.Module):
                     stride=stride, padding=1, bias=False,
                 ),
                 nn.BatchNorm2d(hidden),
-                nn.SiLU(inplace=True),
+                nn.GELU(),
             ]
             if se_ratio > 0:
                 layers.append(
@@ -627,7 +638,7 @@ class FusedMBConv(nn.Module):
                     stride=stride, padding=1, bias=False,
                 ),
                 nn.BatchNorm2d(out_channels),
-                nn.SiLU(inplace=True),
+                nn.GELU(),
             ]
             if se_ratio > 0:
                 layers.append(
@@ -687,7 +698,7 @@ class EfficientNetV2UNet(nn.Module):
         self,
         geo_channels: int = N_SLOTS,
         mw_channels: int = N_MW_SLOTS,
-        base_channels: int = 32,
+        base_channels: int = 64,
         depth: int = 4,
         expand_ratio: int = 4,
         se_ratio: float = 0.25,
@@ -726,22 +737,23 @@ class EfficientNetV2UNet(nn.Module):
 
         # Input stems. The geo stem downsamples to the microwave resolution.
         self.geo_stem = nn.Sequential(
+            StandardizationLayer("geo", 16),
             nn.Conv2d(
                 geo_channels, channels, 3,
                 stride=geo_downsample, padding=1, bias=False,
             ),
             nn.BatchNorm2d(channels),
-            nn.SiLU(inplace=True),
+            nn.GELU(),
             FusedMBConv(channels, channels, expand_ratio=1),
         )
-        self.mw_stem = nn.Sequential(
-            nn.Conv2d(mw_channels, channels, 3, padding=1, bias=False),
-            nn.BatchNorm2d(channels),
-            nn.SiLU(inplace=True),
-            FusedMBConv(channels, channels, expand_ratio=1),
-        )
-        # Fuse the two (concatenated) feature maps.
-        self.fuse = FusedMBConv(2 * channels, channels, expand_ratio=1)
+        #self.mw_stem = nn.Sequential(
+        #    nn.Conv2d(mw_channels, channels, 3, padding=1, bias=False),
+        #    nn.BatchNorm2d(channels),
+        #    nn.GELU(inplace=True),
+        #    FusedMBConv(channels, channels, expand_ratio=1),
+        #)
+        ## Fuse the two (concatenated) feature maps.
+        #self.fuse = FusedMBConv(2 * channels, channels, expand_ratio=1)
 
         # Encoder: ``depth`` downsampling stages, doubling the channels each time.
         self.encoder = nn.ModuleList()
@@ -807,7 +819,15 @@ class EfficientNetV2UNet(nn.Module):
             channels //= 2
 
         self.quantiles = torch.tensor(quantiles)
-        self.head = nn.Conv2d(channels, out_channels, 1)
+        self.head = nn.Sequential(
+            nn.Conv2d(channels, channels, 1),
+            nn.BatchNorm2d(channels),
+            nn.GELU(),
+            nn.Conv2d(channels, channels, 1),
+            nn.BatchNorm2d(channels),
+            nn.GELU(),
+            nn.Conv2d(channels, out_channels, 1),
+        )
 
     @staticmethod
     def _make_stage(
@@ -864,34 +884,35 @@ class EfficientNetV2UNet(nn.Module):
         if x_mw.ndim == 5:
             x_mw = x_mw.permute((0, 2, 1, 3, 4)).flatten(0, 1)
 
-        geo = channel_dropout(x_geo, 0.1, training=self.training)
-        geo = batch_dropout(geo, 0.1, training=self.training)
-        mw = channel_dropout(x_mw, 0.1, training=self.training)
-        mw = batch_dropout(mw, 0.1, training=self.training)
+        geo = channel_dropout(x_geo, 0.0, training=self.training)
+        geo = batch_dropout(geo, 0.0, training=self.training)
+        mw = channel_dropout(x_mw, 0.0, training=self.training)
+        mw = batch_dropout(mw, 0.0, training=self.training)
 
-        mw_feat = self.mw_stem(torch.nan_to_num(mw, nan=-1.5))
+        #mw_feat = self.mw_stem(torch.nan_to_num(mw, nan=-1.5))
         geo_feat = self.geo_stem(torch.nan_to_num(geo, nan=-1.5))
 
         # The output resolution follows the microwave/reference grid.
-        reference = mw_feat if mw_feat is not None else geo_feat
-        size = reference.shape[-2:]
-        batch, device, dtype = (
-            reference.shape[0], reference.device, reference.dtype,
-        )
-        if geo_feat is None:
-            geo_feat = torch.zeros(
-                batch, self.base_channels, *size, device=device, dtype=dtype
-            )
-        elif geo_feat.shape[-2:] != size:
-            geo_feat = F.interpolate(
-                geo_feat, size=size, mode="bilinear", align_corners=False
-            )
-        if mw_feat is None:
-            mw_feat = torch.zeros(
-                batch, self.base_channels, *size, device=device, dtype=dtype
-            )
+        #reference = mw_feat if mw_feat is not None else geo_feat
+        #size = reference.shape[-2:]
+        #batch, device, dtype = (
+        #    reference.shape[0], reference.device, reference.dtype,
+        #)
+        #if geo_feat is None:
+        #    geo_feat = torch.zeros(
+        #        batch, self.base_channels, *size, device=device, dtype=dtype
+        #    )
+        #elif geo_feat.shape[-2:] != size:
+        #    geo_feat = F.interpolate(
+        #        geo_feat, size=size, mode="bilinear", align_corners=False
+        #    )
+        #if mw_feat is None:
+        #    mw_feat = torch.zeros(
+        #        batch, self.base_channels, *size, device=device, dtype=dtype
+        #    )
 
-        x = self.fuse(torch.cat([geo_feat, mw_feat], dim=1))
+        #x = self.fuse(torch.cat([geo_feat, mw_feat], dim=1))
+        x = geo_feat
 
         # Encoder, keeping the skip connections (current frame only when temporal).
         if has_time:

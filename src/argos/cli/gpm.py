@@ -16,6 +16,7 @@ import numpy as np
 
 from argos.data.gpm import (
     gpm_gmi_obs,
+    gcomw1_amsr2_obs,
     gpm_gmi_ref,
     gpm_amsr2_ref,
     f16_ssmis_obs,
@@ -40,6 +41,7 @@ LOGGER = logging.getLogger(__name__)
 
 SENSORS = {
     'gpm_gmi': gpm_gmi_obs,
+    'gcomw1_amsr2': gcomw1_amsr2_obs,
     'f16_ssmis': f16_ssmis_obs,
     'f17_ssmis': f17_ssmis_obs,
     'f18_ssmis': f18_ssmis_obs,

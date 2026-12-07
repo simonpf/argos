@@ -21,142 +21,56 @@ import numpy as np
 
 SATELLITES_DIR = Path(__file__).parent / "satellites"
 
-# ---------------------------------------------------------------------------
-# Canonical geostationary slot definitions
-# ---------------------------------------------------------------------------
-N_SLOTS = 17
-EXTRA_SLOT = N_SLOTS - 1
+#
+# Observations Slots
+#
 
-# Canonical slot center wavelengths in micrometers (GOES ABI bands 1-16, then
-# the catch-all extra visible slot which has no fixed wavelength).
-SLOT_WAVELENGTHS: Tuple[float, ...] = (
-    0.47, 0.64, 0.86, 1.37, 1.6, 2.2, 3.9, 6.2,
-    6.9, 7.3, 8.4, 9.6, 10.3, 11.2, 12.3, 13.3, np.nan,
-)
-SLOT_NAMES: Tuple[str, ...] = (
-    "blue", "red", "veggie", "cirrus", "snow/ice", "cloud particle",
-    "shortwave IR", "upper WV", "mid WV", "lower WV", "cloud phase", "ozone",
-    "clean IR window", "IR window", "dirty IR window", "CO2",
-    "extra visible (green/HRV)",
-)
+GEO_SLOTS = {
+    0: "0.47",
+    1: "0.64",
+    2: "0.86",
+    3: "1.37",
+    4: "1.6",
+    5: "2.2",
+    6: "3.9",
+    7: "6.2",
+    8: "6.9",
+    9: "7.3",
+    10: "8.4",
+    11: "9.6",
+    12: "10.3",
+    13: "11.2",
+    14: "12.3",
+    15: "13.3",
+    16: "broadband"
+}
+N_GEO_SLOTS = len(GEO_SLOTS)
 
-# ---------------------------------------------------------------------------
-# Canonical microwave slot definitions
-# ---------------------------------------------------------------------------
-N_MW_SLOTS = 15
+MW_SLOTS = {
+    0: "10V",
+    1: "10H",
+    2: "19V",
+    3: "19H",
+    4: "23V",
+    5: "23H",
+    6: "37V",
+    7: "37H",
+    8: "89V",
+    9: "89H",
+    10: "165V",
+    11: "165H",
+    12: "183±1",
+    13: "183±1.8",
+    14: "183±3",
+    15: "183±4.5",
+    16: "183±7",
+    17: "205"
+}
+N_MW_SLOTS = len(MW_SLOTS)
 
-# Canonical microwave slots: (frequency [GHz], 183-GHz offset [GHz], pol class).
-MW_SLOTS: Tuple[Tuple[float, float, str], ...] = (
-    (19.35, 0.0, "V"), (19.35, 0.0, "H"),
-    (22.5, 0.0, "V"), (31.4, 0.0, "V"),
-    (37.0, 0.0, "V"), (37.0, 0.0, "H"),
-    (89.5, 0.0, "V"), (91.65, 0.0, "H"),
-    (157.0, 0.0, "H"),
-    (183.31, 1.0, "H"), (183.31, 1.8, "H"), (183.31, 3.0, "H"),
-    (183.31, 4.5, "H"), (183.31, 6.8, "H"),
-    (157.0, 0.0, "V"),
-    (91.655, 0.0, "TMS"),
-)
-MW_SLOT_NAMES: Tuple[str, ...] = (
-    "19V", "19H", "23V", "31V", "37V", "37H", "89V", "89H", "157H",
-    "183±1", "183±1.8", "183±3", "183±4.5", "183±7",
-    "157V",
-    "91 (TMS)",
-)
-
-# ---------------------------------------------------------------------------
-# Slot-building helpers
-# ---------------------------------------------------------------------------
-
-def _pol_class(pol: str) -> str:
-    """Map a polarization label to its class (V/QV -> 'V', H/QH -> 'H')."""
-    pol = pol.upper()
-    if pol in ("V", "QV"):
-        return "V"
-    if pol in ("H", "QH"):
-        return "H"
-    return pol
-
-
-def _build_geo_slots(
-    wavelengths: Sequence[float],
-    explicit: Optional[Sequence[Optional[int]]] = None,
-) -> List[int]:
-    """
-    Assign geo channels to slots by nearest wavelength.
-
-    ``explicit[i]``, when not ``None``, overrides auto-computation for channel
-    ``i``. Channels that cannot be matched to any ABI slot are placed in
-    :data:`EXTRA_SLOT`.
-    """
-    abi_slots = [(i, wl) for i, wl in enumerate(SLOT_WAVELENGTHS) if np.isfinite(wl)]
-    result = [-1] * len(wavelengths)
-    assigned: Dict[int, Tuple[int, float]] = {}
-    for channel, wavelength in enumerate(wavelengths):
-        if explicit is not None and explicit[channel] is not None:
-            result[channel] = int(explicit[channel])
-            continue
-        slot, distance = min(
-            ((i, abs(wavelength - wl)) for i, wl in abi_slots), key=lambda t: t[1]
-        )
-        if slot in assigned:
-            if distance < assigned[slot][1]:
-                result[assigned[slot][0]] = -1
-                assigned[slot] = (channel, distance)
-                result[channel] = slot
-        else:
-            assigned[slot] = (channel, distance)
-            result[channel] = slot
-    for channel in range(len(wavelengths)):
-        if result[channel] == -1:
-            result[channel] = EXTRA_SLOT
-    return result
-
-
-def _build_mw_slots(
-    channels: Sequence[Union[int, Tuple[float, float, str]]],
-    explicit: Optional[Sequence[Optional[int]]] = None,
-) -> List[int]:
-    """
-    Assign microwave channels to slots by nearest (frequency, offset, pol).
-
-    A channel given as a plain ``int`` is assigned that slot directly.
-    ``explicit[i]``, when not ``None``, overrides auto-computation for channel
-    ``i`` (useful when a channel has frequency info but a prescribed slot).
-    """
-    result = [-1] * len(channels)
-    assigned: Dict[int, Tuple[int, float]] = {}
-    for channel, spec in enumerate(channels):
-        if explicit is not None and explicit[channel] is not None:
-            result[channel] = int(explicit[channel])
-            continue
-        if isinstance(spec, int):
-            result[channel] = spec
-            continue
-        freq, offset, pol = spec
-        pc = _pol_class(pol)
-        candidates = [
-            (i, (freq - sf) ** 2 + (offset - so) ** 2)
-            for i, (sf, so, sp) in enumerate(MW_SLOTS)
-            if _pol_class(sp) == pc
-        ]
-        if not candidates:
-            continue
-        slot, distance = min(candidates, key=lambda t: t[1])
-        if slot in assigned:
-            if distance < assigned[slot][1]:
-                result[assigned[slot][0]] = -1
-                assigned[slot] = (channel, distance)
-                result[channel] = slot
-        else:
-            assigned[slot] = (channel, distance)
-            result[channel] = slot
-    return result
-
-
-# ---------------------------------------------------------------------------
-# Satellite dataclass
-# ---------------------------------------------------------------------------
+#
+# Satellite Objects
+#
 
 GeoChannel = float  # center wavelength in micrometers
 MWChannel = Tuple[float, float, str]  # (frequency GHz, offset GHz, polarization)
@@ -182,7 +96,6 @@ class Satellite:
                   tuples for microwave satellites.
         slots:    Per-channel slot index into the common geo or MW slot set.
     """
-
     name: str
     platform: str
     sensor: str
@@ -205,7 +118,7 @@ class Satellite:
 
     @property
     def n_slots(self) -> int:
-        return N_SLOTS if self.is_geo else N_MW_SLOTS
+        return N_GEO_SLOTS if self.is_geo else N_MW_SLOTS
 
     @classmethod
     def from_toml(cls, path: Path) -> "Satellite":
@@ -222,23 +135,22 @@ class Satellite:
 
         raw_channels = data.get("channels", [])
 
+
         if sat_type == "geo":
             channels: List[AnyChannel] = [
                 float(ch["wavelength"]) for ch in raw_channels
             ]
-            explicit_slots = [ch.get("slot") for ch in raw_channels]
-            slots = _build_geo_slots(channels, explicit_slots)  # type: ignore[arg-type]
+            slots = [ch.get("slot") for ch in raw_channels]
         else:
             channels = []
-            explicit_slots = []
+            slots = []
             for ch in raw_channels:
                 channels.append((
                     float(ch["frequency"]),
                     float(ch.get("offset", 0.0)),
                     str(ch["polarization"]),
                 ))
-                explicit_slots.append(ch.get("slot"))
-            slots = _build_mw_slots(channels, explicit_slots)  # type: ignore[arg-type]
+                slots.append(ch.get("slot"))
 
         return cls(
             name=name,
@@ -251,11 +163,7 @@ class Satellite:
         )
 
 
-# ---------------------------------------------------------------------------
-# Registry
-# ---------------------------------------------------------------------------
-
-_REGISTRY: Optional[Dict[str, Satellite]] = None
+_SATELLITES: Optional[Dict[str, Satellite]] = None
 
 
 def load_all_satellites(
@@ -272,12 +180,12 @@ def load_all_satellites(
 
 def get_satellite(name: str) -> Satellite:
     """Return the named satellite, loading the registry on first call."""
-    global _REGISTRY
-    if _REGISTRY is None:
-        _REGISTRY = load_all_satellites()
-    if name not in _REGISTRY:
+    global _SATELLITES
+    if _SATELLITES is None:
+        _SATELLITES = load_all_satellites()
+    if name not in _SATELLITES:
         raise KeyError(
             f"No satellite definition found for '{name}'. "
-            f"Available: {sorted(_REGISTRY)}."
+            f"Available: {sorted(_SATELLITES)}."
         )
-    return _REGISTRY[name]
+    return _SATELLITES[name]

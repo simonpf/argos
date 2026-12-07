@@ -1,31 +1,31 @@
 platform = "Suomi NPP"
 sensor   = "ATMS"
 type     = "mw"
-priority = 9
+priority = 5
 
 [[channels]]
 frequency    = 23.8
 offset       = 0.0
 polarization = "V"
-slot         = 2
+slot         = 4
 
 [[channels]]
 frequency    = 31.4
 offset       = 0.0
 polarization = "V"
-slot         = 3
+slot         = 6
 
 [[channels]]
 frequency    = 88.2
 offset       = 0.0
 polarization = "V"
-slot         = 6
+slot         = 8
 
 [[channels]]
 frequency    = 165.5
 offset       = 0.0
 polarization = "H"
-slot         = 9
+slot         = 11
 
 [[channels]]
 frequency    = 183.31

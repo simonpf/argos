@@ -36,4 +36,4 @@ def get_file_date(path: Path) -> datetime:
     Return:
         A datetime object representing the time.
     """
-    return datetime.strptime(Path(path).stem.split()[-1], "%Y%m%d%H%M%S")
+    return datetime.strptime(Path(path).stem.split("_")[-1], "%Y%m%d%H%M%S")

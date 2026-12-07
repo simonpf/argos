@@ -1,35 +1,35 @@
 platform = "MetOp-C"
 sensor   = "MHS"
 type     = "mw"
-priority = 8
+priority = 4
 
 [[channels]]
 frequency    = 89.0
 offset       = 0.0
 polarization = "V"
-slot         = 6
+slot         = 8
 
 [[channels]]
 frequency    = 157.0
 offset       = 0.0
 polarization = "V"
-slot         = 8
+slot         = 10
 
 [[channels]]
 frequency    = 183.31
 offset       = 1.0
 polarization = "H"
-slot         = 10
+slot         = 12
 
 [[channels]]
 frequency    = 183.31
 offset       = 3.0
 polarization = "H"
-slot         = 12
+slot         = 14
 
 # 190.31 GHz = 183.31 + 7 GHz
 [[channels]]
 frequency    = 190.31
 offset       = 0.0
 polarization = "H"
-slot         = 14
+slot         = 16
