@@ -286,7 +286,7 @@ axes.spines.right:  True
 
 axes.unicode_minus: True  # use Unicode for the minus symbol rather than hyphen.  See
                           # https://en.wikipedia.org/wiki/Plus_and_minus_signs#Character_codes
-axes.prop_cycle: cycler('color', ['6d37d0', '9de395', 'd58685', '7ee8fa', '9a6c00', 'afc97e' '5a3a31'])
+axes.prop_cycle: cycler('color', ['6d37d0', '9de395', 'd58685', '7ee8fa', '9a6c00', 'afc97e', '5a3a31'])
 
 axes.xmargin:   .05  # x margin.  See `axes.Axes.margins`
 axes.ymargin:   .05  # y margin.  See `axes.Axes.margins`

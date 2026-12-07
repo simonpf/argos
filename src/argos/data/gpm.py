@@ -13,7 +13,7 @@ from typing import Dict, List, Tuple, Union
 import numpy as np
 import pansat
 from pansat.time import TimeRange
-from pansat.utils import get_resample_info, resample_data
+from pansat.utils import get_resample_info, resample_data, resample_data_binned
 from pansat.products.satellite.gpm import (
     l1c_r_xcal2016c_gpm_gmi_v08a,
     l1c_xcal2016v_gcomw1_amsr2_v08a,
@@ -35,6 +35,7 @@ from pansat.products.satellite.gpm import (
     l1c_xcal2025n_tropics05_tms_parv804,
     l1c_xcal2025n_tropics06_tms_parv804,
     l2a_clim_gprof_gpm_gmi_v08a,
+    l2a_gprof_gpm_gmi_v08a,
     l2a_clim_gprof_gcomw1_amsr2_v08a
 )
 import xarray as xr
@@ -652,10 +653,9 @@ class GPMRefData:
 
                     swath_data["surface_precip"] = swath_data["surface_precip"].astype(np.float32)
 
-                    data_r = resample_data(
+                    data_r = resample_data_binned(
                         swath_data,
                         grid,
-                        radius_of_influence=self.radius_of_influence
                     )
 
                     time_range = rec.temporal_coverage

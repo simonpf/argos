@@ -46,17 +46,6 @@ from argos.data.satellite import (
 )
 
 
-zarr.config.set({
-    "threading.max_workers": 1,
-    "codec_pipeline": {
-        "path": "zarrs.ZarrsCodecPipeline",
-        "direct_io": True,
-        "chunk_concurrent_minimum": 1,
-        "chunk_concurrent_maximum": 1,
-        "batch_size": 1
-    },
-})
-
 
 LOGGER = logging.getLogger(__name__)
 
@@ -281,6 +270,36 @@ class ArgosData(Dataset):
         return ref_f
 
 
+    def load_target_precip_slc(
+            self,
+            sample_ind: int,
+            lat_slc: slice,
+            lon_slc: slice
+    ) -> np.ndarray:
+        """
+        Load and decode reference precipitation.
+
+        Args:
+            sample_ind: The sample index identifying the reference data file.
+            lat_slc: Slice defining the latitudinal extent of the data to load.
+            lon_slc: Slice defining the longitudinal extent of the data to load.
+
+        Return:
+            The reference precipitation with scaling factors and missing values
+            applied.
+
+        """
+        meta = self.reference_meta
+        filename = meta.filename.data[sample_ind]
+        store =  zarr.open(self.path / self.reference_name  / filename, mode="r")
+        ref = np.array(store["surface_precip"][lat_slc, lon_slc])
+        scale = float(store.attrs.get("scale_factor", 0.02))
+        fill = store.attrs.get("fill_value", -1)
+        ref_f = ref.astype(np.float32) * scale
+        ref_f[ref == fill] = np.nan
+        return ref_f
+
+
     def load_geo_obs(
             self,
             path: Path,
@@ -428,8 +447,13 @@ class ArgosData(Dataset):
     ) -> xr.Dataset:
         """
         Extract matched observations and reference precipitation including both
-        Geo and MW.
+        Geo and MW observations.
 
+        Args:
+            ref_ind: The index identifying the reference data file.
+            subsample: Subsampling applied to the valid reference indices.
+            n_steps: The number of times steps to include.
+            tile_size: The size of the tiles to extract given in units of overview grid.
         """
         ref_data = self.reference_meta[{"samples": ref_ind}]
         ref_time = ref_data.time.data
@@ -469,15 +493,15 @@ class ArgosData(Dataset):
                 and 15 < cell[1] and cell[1] < 75
             ]
 
-            cell_inds = np.random.choice(
-                np.arange(len(cells)),
-                len(cells) // subsample,
-                replace=False
-            )
+
+            cell_inds = np.random.permutation(len(cells))
             cells = [cells[ind] for ind in cell_inds]
+            if subsample != 1:
+                cells = cells[len(cells) // subsample]
 
+            while len(cells):
 
-            for cell_ind, cell in enumerate(cells):
+                cell = cells[0]
 
                 lat_slc = slice(cell[1] - sze // 2, cell[1] + sze // 2)
                 lon_slc = slice(cell[2] - sze // 2, cell[2] + sze // 2)
@@ -493,6 +517,26 @@ class ArgosData(Dataset):
                 time_geo = []
                 time_mw = []
 
+                x_jitter = np.random.randint(-MW_CELL // 2, MW_CELL // 2)
+                y_jitter = np.random.randint(-MW_CELL // 2, MW_CELL // 2)
+
+                lat_slc_mw = slice(
+                    cell[1] - sze // 2 * MW_CELL + y_jitter,
+                    cell[1] + sze // 2 * MW_CELL + y_jitter
+                )
+                lon_slc_mw = slice(
+                    cell[2] - sze // 2 * MW_CELL + y_jitter,
+                    cell[2] + sze // 2 * MW_CELL + y_jitter
+                )
+                lat_slc_geo = slice(
+                    cell[1] - sze // 2 * GEO_CELL + y_jitter * 2,
+                    cell[1] + sze // 2 * GEO_CELL + y_jitter * 2
+                )
+                lon_slc_geo = slice(
+                    cell[2] - sze // 2 * GEO_CELL + y_jitter * 2,
+                    cell[2] + sze // 2 * GEO_CELL + y_jitter * 2
+                )
+
                 for step in range(0, n_steps + 1):
 
                     slot_time = ref_data.time.data[cell[1:]] - step * time_step
@@ -504,9 +548,10 @@ class ArgosData(Dataset):
                     if d_t[geo_ind] < self.time_window:
                         geo_file = geo_data.filename.data[geo_ind]
                         geo_time = geo_data.time.data[geo_ind]
-                        obs = self.load_geo_obs(
+                        obs = self.load_geo_obs_slc(
                             self.path / geo_sat / geo_file,
-                            *cell[1:], tile_size
+                            lat_slc_geo,
+                            lon_slc_geo
                         )
                         obs = slot_observations(obs, geo_sat)
                     else:
@@ -520,7 +565,6 @@ class ArgosData(Dataset):
                     mw_sensor_s = -1.0 * np.ones_like(obs_mw_s[0])
                     mw_time = np.datetime64("NAT", "ns")
 
-
                     for sat_ind, (mw_sat, data) in enumerate(mw_meta_c.items()):
 
                         d_t = np.abs(slot_time - data.time.data)
@@ -532,9 +576,10 @@ class ArgosData(Dataset):
                         slot_times = slot_data.time.data
                         mw_time = slot_times[np.isfinite(slot_times)][0]
                         obs_s = slot_observations(
-                            self.load_mw_obs(
+                            self.load_mw_obs_slc(
                                 self.path / mw_sat / mw_file,
-                                *cell[1:], tile_size
+                                lat_slc_mw,
+                                lon_slc_mw
                             ),
                             mw_sat
                         )
@@ -546,11 +591,14 @@ class ArgosData(Dataset):
                     obs_mw.append(obs_mw_s)
                     mw_sensor.append(mw_sensor_s)
 
-
                 obs_geo = np.stack(obs_geo, axis=1)
                 obs_mw = np.stack(obs_mw, axis=1)
                 mw_sensor = np.stack(mw_sensor, axis=0)
-                targ = self.load_target_precip(ref_ind, cell[1], cell[2], tile_size)
+                targ = self.load_target_precip_slc(
+                    ref_ind,
+                    lat_slc_mw,
+                    lon_slc_mw
+                )
                 sample = xr.Dataset({
                     "obs_geo": (("channels_geo", "time", "y_geo", "x_geo"), obs_geo),
                     "obs_mw": (("channels_mw", "time", "y", "x"), obs_mw),
@@ -561,8 +609,20 @@ class ArgosData(Dataset):
                 })
                 sat_names = list(mw_meta)
                 sample.attrs["microwave_satellites"] = sat_names
-
                 samples.append(sample)
+
+                # Remove cells covered by the observations
+                new_cells = []
+                cell_lower = cell[0] - tile_size // 2
+                cell_upper = cell[0] + tile_size // 2
+                cell_left = cell[1] - tile_size // 2
+                cell_right = cell[1] + tile_size // 2
+                for other_cell in cells[1:]:
+                    if ((cell_lower <= other_cell[0]) and (other_cell[0] <= cell_upper) and (cell_left <= other_cell[1]) and (other_cell[0] <= cell_right)):
+                        print("Removing cell :: ", other_cell, cell)
+                        continue
+                    new_cells.append(other_cell)
+                cells = other_cells
 
         if len(samples) == 0:
             return None
@@ -627,6 +687,7 @@ class ArgosData(Dataset):
             end_time: np.datetime64,
             include_mw: bool = False,
             subsample: int = 10,
+            randomize: bool = False
     ) -> None:
         """
         Extract training data from matched reference and geostationary observations.
@@ -637,6 +698,7 @@ class ArgosData(Dataset):
             end_time: The end time at which to end data extraction.
             include_mw: Whether to include observations from microwave sensors.
             subsample: Subsampling applied to thin the matched reference cells.
+            randomize: Set to 'True' to randomize order of reference files.
         """
         from numcodecs.zarr3 import Blosc
         output_path = Path(output_path)
@@ -675,7 +737,10 @@ class ArgosData(Dataset):
         ref_meta = self.reference_meta
         ref_time = ref_meta.time
         in_range = (start_time <= ref_time) * (ref_time < end_time)
+
         ref_inds = sorted(list(np.unique(np.where(in_range.data)[0])))
+        if randomize:
+            ref_inds = np.random.permutation(ref_inds)
 
         for ref_ind in tqdm(ref_inds, "Extracting Training Samples"):
             if include_mw:
@@ -857,10 +922,24 @@ class ArgosData(Dataset):
 
     def load_input_data(
             self,
-            time,
+            time: np.datetime64,
             bounds: Tuple[float, float, float, float]=(-180., -90.0, 180.0, 90.0),
             n_steps: int = 0
     ):
+        """
+        Load retrieval input data for a given reference time.
+
+        Args:
+            time: A numpy.datetype64 object specifying the reference time for which
+                to load the retrieval input data.
+            bounds: A tuple ``(lon_min, lat_min, lon_max, lat_max)`` defining a spatial
+                bounding box for the data to load.
+            n_steps: The number of timesteps to load.
+
+        Return:
+            A dictionary holding the input data as well as the output grid
+            coordinates.
+        """
         lon_min, lat_min, lon_max, lat_max = bounds
         ref_meta = self.reference_meta
 
@@ -920,13 +999,12 @@ class ArgosData(Dataset):
 
         for step, slot_time in enumerate(times):
 
-            print(time, slot_time)
             slot_min = slot_time - self.time_window
             slot_max = slot_time + self.time_window
 
             d_t = np.abs(geo_data.time.data - slot_time)
-            geo_ind = np.argmin(d_t)
-            if d_t[geo_ind] <= self.time_window:
+            if 0 < len(d_t) and d_t.min() <= self.time_window:
+                geo_ind = np.argmin(d_t)
                 geo_file = geo_data.filename.data[geo_ind]
                 geo_time = geo_data.time.data[geo_ind]
                 lat_slc_geo = slice(GEO_CELL * lat_slc.start, GEO_CELL * lat_slc.stop)
@@ -943,6 +1021,7 @@ class ArgosData(Dataset):
             obs_geo.append(obs)
             time_geo.append(geo_time)
 
+            # Add microwave observations.
             M, N = obs.shape[1:]
             obs_mw_s = np.nan * np.zeros((N_MW_SLOTS, M // 2, N // 2))
             mw_time = np.datetime64("NAT", "ns")
@@ -950,7 +1029,9 @@ class ArgosData(Dataset):
             for mw_sat, data in mw_meta.items():
 
                 d_t = np.abs(slot_time - data.time.data)
-                mw_inds = np.where(d_t < self.time_window)[0]
+                if len(d_t) == 0:
+                    continue
+                mw_inds = np.where(d_t <= self.time_window)[0]
                 if len(mw_inds) == 0:
                     continue
                 slot_data = data[{"samples": mw_inds[0]}]
@@ -966,7 +1047,9 @@ class ArgosData(Dataset):
                     mw_sat
                 )
                 new = np.isnan(obs_mw_s) * np.isfinite(obs_s)
-                obs_mw_s[new] = obs_s[new]
+                time_mask = d_t <= self.time_window
+                time_mask = time_mask.repeat(MW_CELL, 0).repeat(MW_CELL, 1)
+                obs_mw_s[new * time_mask] = obs_s[new * time_mask]
 
             time_mw.append(mw_time)
             obs_mw.append(obs_mw_s)
@@ -2270,6 +2353,11 @@ class ArgosMultiDataset(Dataset):
             "geo": obs_geo,
             "mw": obs_mw
         }
+
+        if self.validation:
+            mw_sensor = torch.tensor(store["mw_sensor"][index])
+            inputs["mw_sensor"] = mw_sensor
+
         return inputs, {"surface_precip": surface_precip}
 
 class ArgosDataset(Dataset):
