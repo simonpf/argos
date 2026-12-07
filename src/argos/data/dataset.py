@@ -29,7 +29,9 @@ from typing import Dict, Iterator, List, Optional, Sequence, Tuple, Union
 import warnings
 
 import numpy as np
+from pytorch_retrieve.inference import run_inference, InferenceConfig
 import torch
+from torch import nn
 from torch.utils.data import Dataset
 from torchvision.transforms import InterpolationMode
 from torchvision.transforms.v2 import functional as tv_functional
@@ -1047,9 +1049,10 @@ class ArgosData(Dataset):
                     mw_sat
                 )
                 new = np.isnan(obs_mw_s) * np.isfinite(obs_s)
-                time_mask = d_t <= self.time_window
+                time_mask = np.abs(slot_times - slot_time) <= self.time_window
                 time_mask = time_mask.repeat(MW_CELL, 0).repeat(MW_CELL, 1)
-                obs_mw_s[new * time_mask] = obs_s[new * time_mask]
+                mask = new * time_mask[None]
+                obs_mw_s[mask] = obs_s[mask]
 
             time_mw.append(mw_time)
             obs_mw.append(obs_mw_s)
@@ -1075,6 +1078,70 @@ class ArgosData(Dataset):
 
         return inpt
 
+
+    def run_retrieval(
+            self,
+            model: nn.Module,
+            time: np.datetime64,
+            bnds: Tuple[float, float, float, float] = (-180, -90, 180, 90),
+            device: str = "cuda",
+            dtype: torch.dtype = torch.float32
+    ) -> xr.Dataset:
+        """
+        Run retrieval for given output time.
+
+        Args:
+            model: The trained Argos retrieval model.
+            time: The valid retrieval time.
+            bnds: An optional tuple of the form
+                ``(lon_min, lat_min, lon_max, lat_max)`` specifying a
+                rectangular longitude-latitude bounding box.
+            device: The device on which to run the retrieval.
+            dtype: The dtype to use for inference.
+
+        Return:
+            An xarray.Dataset containing the retrieval results.
+        """
+        lon_min, lat_min, lon_max, lat_max = bnds
+        input_data = self.load_input_data(
+            time - np.timedelta64(15, "m"),
+            (lon_min, lat_min, lon_max, lat_max),
+            n_steps=12
+        )
+        lons_in = input_data["longitude"]
+        lats_in = input_data["latitude"]
+        inputs = ["mw", "geo"]
+        input_data = {
+            name: torch.tensor(input_data[name])[None] for name in inputs
+        }
+        print({name: np.where(torch.isfinite(tnsr).any(0).any(0).any(1).any(1)) for name, tnsr in input_data.items()})
+
+        inference_config = InferenceConfig.parse(
+            model.output_config,
+            {
+                "batch_size": 16,
+                "tile_size": 320,
+                "spatial_overlap": 80,
+                "retrieval_output": {
+                    "surface_precip": {
+                        "surface_precip": "ExpectedValue"
+                    }
+                }
+            }
+        )
+        res = run_inference(
+            model,
+            input_data,
+            inference_config,
+            device=device,
+            dtype=dtype
+        )[0]
+        results = xr.Dataset({
+            "latitude": (("latitude",), lats_in[:, 0]),
+            "longitude": (("longitude",), lons_in[0]),
+            "surface_precip": (("latitude", "longitude"), res.surface_precip.data)
+        })
+        return results
 
     # ------------------------------------------------------------------
     # Metadata loading
